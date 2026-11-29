@@ -78,13 +78,15 @@ class Change:
         self.ab = None            # {"ratio", "noise", "n"} from the regression guard
         self.portable = False
         self.portable_note = None
+        self.neural = None        # {"pred_ratio", "win_prob", "beam_score"} from the neural cost model
 
     def to_json(self):
         return {"title": self.title, "detail": self.detail, "function": self.fn,
                 "before": self.before, "after": self.after, "kind": self.kind,
                 "status": self.status, "message": self.message, "rule": self.rule,
                 "verification": self.verification, "ab": self.ab,
-                "portable": self.portable, "portable_note": self.portable_note}
+                "portable": self.portable, "portable_note": self.portable_note,
+                "neural": self.neural}
 
 
 def _enclosing_function(node):

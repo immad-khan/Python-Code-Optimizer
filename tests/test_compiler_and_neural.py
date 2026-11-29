@@ -1,5 +1,6 @@
 """End-to-end tests for deterministic compiler passes (`inline_helper`, `loop_fusion`,
-`sliding_extrema`, module-constant `dead_branch`) and the Neuro-Symbolic CEGIS Referee."""
+`sliding_extrema`, module-constant `dead_branch`), the trained Neural Cost Model + Beam Search,
+and zero-LLM / zero-preset-example invariants."""
 import ast
 import json
 import math
@@ -71,7 +72,6 @@ def sum_clean(a):
     assert "idioms" in applied_rules, applied_rules
     assert "return sum(a)" in res["optimized"]["code"], res["optimized"]["code"]
 
-    # Mutated global must NEVER be folded as a constant
     mutated_src = """FLAG = False
 
 def toggle():
@@ -91,7 +91,6 @@ def total(a):
 
 
 def test_loop_fusion_and_multi_pass_chaining():
-    # Two sequential append loops lift via `idioms` to ListComps, then fuse via `loop_fusion` into 1 pass!
     src = """def filter_and_scale(a):
     pos = []
     for x in a:
@@ -109,7 +108,6 @@ def test_loop_fusion_and_multi_pass_chaining():
     opt_code = res["optimized"]["code"]
     assert "[x * 3 + 1 for x in a if x > 0]" in opt_code, opt_code
 
-    # Must NOT fuse if intermediate list `pos` is still used afterwards!
     live_src = """def keep_both(a):
     pos = [x for x in a if x > 0]
     out = [y * 2 for y in pos]
@@ -120,7 +118,6 @@ def test_loop_fusion_and_multi_pass_chaining():
 
 
 def test_sliding_extrema_max_and_min():
-    # Shape S1: slice max(nums[i:i+k])
     s1 = """def max_sliding_window(nums, k):
     out = []
     for i in range(len(nums) - k + 1):
@@ -132,7 +129,6 @@ def test_sliding_extrema_max_and_min():
     assert any(c["rule"] == "sliding_extrema" and c["status"] == "applied" for c in r1["changes"])
     assert "O(n) when" in r1["report"][0]["static_after"], r1["report"][0]
 
-    # Shape S2: explicit nested inner loop min
     s2 = """def min_sliding_window(nums, k):
     out = []
     for i in range(len(nums) - k + 1):
@@ -147,7 +143,6 @@ def test_sliding_extrema_max_and_min():
     assert r2["ok"] and r2["changed"]
     assert any(c["rule"] == "sliding_extrema" and c["status"] == "applied" for c in r2["changes"])
 
-    # Direct semantic + type parity check across tricky edge cases
     ns_orig, ns_opt = {}, {}
     exec(s1, ns_orig)
     exec(r1["optimized"]["code"], ns_opt)
@@ -168,126 +163,96 @@ def test_sliding_extrema_max_and_min():
             assert engine.strict_equal(expected, actual), (arr, k, expected, actual)
 
 
-def test_ai_ast_security_sandbox():
-    orig = engine.set_parents(ast.parse("def solve(nums, k):\n    return 0\n"))
-
-    # 1. Dangerous imports blocked
-    ok, _, msg = engine.validate_ai_candidate_ast(orig, "solve", "import subprocess\ndef solve(nums, k):\n    return 0\n")
-    assert not ok and "subprocess" in msg, msg
-
-    # 2. Dangerous builtins (`eval`, `open`, `__import__`) blocked
-    ok, _, msg = engine.validate_ai_candidate_ast(orig, "solve", "def solve(nums, k):\n    return eval('1')\n")
-    assert not ok and "eval" in msg, msg
-
-    # 3. Dunder attribute traversal blocked
-    ok, _, msg = engine.validate_ai_candidate_ast(orig, "solve", "def solve(nums, k):\n    return nums.__class__\n")
-    assert not ok and "__class__" in msg, msg
-
-    # 4. Parameter rename / signature mismatch blocked
-    ok, _, msg = engine.validate_ai_candidate_ast(orig, "solve", "def solve(arr, k):\n    return 0\n")
-    assert not ok and "signature mismatch" in msg, msg
-
-    # 5. In-place parameter mutation blocked when original was pure
-    ok, _, msg = engine.validate_ai_candidate_ast(orig, "solve", "def solve(nums, k):\n    nums.sort()\n    return 0\n")
-    assert not ok and "purity" in msg, msg
-
-    # 6. Safe stdlib import (`collections`, `bisect`) + helper auto-nesting allowed!
-    ok, spliced, _ = engine.validate_ai_candidate_ast(
-        orig,
-        "solve",
-        "from collections import deque\ndef _helper(v):\n    return v + 1\ndef solve(nums, k):\n    return _helper(len(deque(nums)))\n",
-    )
-    assert ok and "from collections import deque" in spliced, spliced
-
-
-def test_cegis_counterexample_repair_and_slowdown_rejection():
-    # O(n^2) longest subarray with sum == 0 (not in deterministic template library -> ideal CEGIS target!)
-    src = """def longest_zero_sum_subarray(nums):
-    best = 0
+def test_neural_cost_model_ranking_and_calibration():
+    # 1. High-impact O(n^2) -> O(n) hash-map rewrite materialized by the real `pairs` pass
+    twosum_src = """def two_sum(nums, target):
     for i in range(len(nums)):
-        cur = 0
-        for j in range(i, len(nums)):
-            cur += nums[j]
-            if cur == 0 and j - i + 1 > best:
-                best = j - i + 1
-    return best
+        for j in range(i + 1, len(nums)):
+            if nums[i] + nums[j] == target:
+                return [i, j]
+    return None
 """
-    # Part A: Round 1 has an off-by-one bug (forgets `first_seen = {0: -1}`); Round 2 repairs from counterexample!
-    prompts_seen = []
+    before_twosum = engine.set_parents(ast.parse(twosum_src))
+    cand_tree = engine.set_parents(ast.parse(twosum_src))
+    cand_an = engine.StaticAnalyzer(cand_tree)
+    kind, fn_name, payload, _ = engine._run_finder("pairs", cand_tree, cand_an)[0]
+    engine.apply_change(cand_tree, kind, payload, cand_an)
+    after_twosum = engine.set_parents(ast.parse(engine.dump_src(cand_tree)))
 
-    def repair_llm(messages):
-        prompts_seen.append(messages)
-        if len(prompts_seen) == 1:
-            return """```python
-def longest_zero_sum_subarray(nums):
-    first = {}
-    cur = 0
-    best = 0
-    for i, x in enumerate(nums):
-        cur += x
-        if cur in first:
-            if i - first[cur] > best:
-                best = i - first[cur]
-        else:
-            first[cur] = i
-    return best
-```"""
-        last_prompt = messages[-1]["content"]
-        assert "REFEREE VERDICT (Round 1): REJECTED" in last_prompt
-        assert "Failing input args:" in last_prompt
-        return """```python
-def longest_zero_sum_subarray(nums):
-    if not all(type(v) is int for v in nums):
-        best = 0
-        for i in range(len(nums)):
-            cur = 0
-            for j in range(i, len(nums)):
-                cur += nums[j]
-                if cur == 0 and j - i + 1 > best:
-                    best = j - i + 1
-        return best
-    first = {0: -1}
-    cur = 0
-    best = 0
-    for i, x in enumerate(nums):
-        cur += x
-        j = first.get(cur)
-        if j is not None:
-            if i - j > best:
-                best = i - j
-        else:
-            first[cur] = i
-    return best
-```"""
+    pred_good = engine.COST_MODEL.score_trees(before_twosum, after_twosum, fn_name, "pairs")
+    assert pred_good["pred_ratio"] > 20.0, pred_good
+    assert pred_good["win_prob"] > 0.99, pred_good
 
-    r_ok = json.loads(engine.run_cegis_pipeline(src, llm_fn=repair_llm, max_rounds=2, model_label="test-cegis"))
-    assert r_ok["ok"] and r_ok["changed"], r_ok
-    assert r_ok["ai_synthesis"]["accepted_count"] == 1, r_ok["ai_synthesis"]
-    assert r_ok["ai_synthesis"]["repaired_via_cegis"] == 1, r_ok["ai_synthesis"]
-    assert r_ok["report"][0]["ratio"] > 5.0, r_ok["report"][0]
-
-    # Part B: Semantically identical but SLOWER AI candidate must be REJECTED by the benchmark referee!
-    tight_src = """def sum_mod(nums):
+    # 2. Regressive transformation on an already-tight O(n) loop
+    before_tight = engine.set_parents(ast.parse("""def sum_mod(nums):
     total = 0
     for x in nums:
         total = (total + x) % 1000000007
     return total
-"""
-
-    def slow_llm(_messages):
-        return """```python
-def sum_mod(nums):
+"""))
+    after_bloat = engine.set_parents(ast.parse("""def sum_mod(nums):
     total = 0
     for i in range(len(nums)):
-        total = (total + int(nums[i]) + 0) % 1000000007
+        _tmp = list(nums[i:i + 1])
+        total = (total + _tmp[0]) % 1000000007
     return total
-```"""
+"""))
+    pred_bad = engine.COST_MODEL.score_trees(before_tight, after_bloat, "sum_mod", "idioms")
+    assert pred_bad["pred_ratio"] < 1.05, pred_bad
+    assert pred_bad["win_prob"] < 0.2, pred_bad
+    assert pred_good["beam_score"] > pred_bad["beam_score"] + 3.0
 
-    r_slow = json.loads(engine.run_cegis_pipeline(tight_src, llm_fn=slow_llm, mode="always", max_rounds=1, model_label="slow-ai"))
-    assert r_slow["ok"]
-    assert r_slow["changed"] is False and r_slow["identical"] is True
-    assert r_slow["ai_synthesis"]["accepted_count"] == 0
-    assert r_slow["ai_synthesis"]["rejected_count"] >= 1
+
+def test_neural_beam_search_telemetry_and_competing_passes():
+    # Function where BOTH `sliding_extrema` and `idioms` (For-append -> ListComp) match on the SAME function!
+    # Without neural ranking, `idioms` turns `for i ... out.append(max(nums[i:i+k]))` into `[max(nums[i:i+k]) ...]`,
+    # whereas neural beam search prioritizes `sliding_extrema` (O(nk) -> O(n) monotonic deque, ~6x faster) AND
+    # explores competing branches cleanly!
+    src = """def sliding_max_competing(nums, k):
+    out = []
+    for i in range(len(nums) - k + 1):
+        out.append(max(nums[i:i + k]))
+    return out
+"""
+    res = json.loads(engine.run_pipeline(src))
+    assert res["ok"] and res["changed"]
+    nn = res.get("neural_model")
+    assert nn is not None, res.keys()
+    assert nn["parameters"] == 6434, nn
+    assert nn["beam_width"] == 2, nn
+    assert nn["candidates_scored"] >= 2, nn
+    assert nn["held_out_r2"] > 0.95, nn
+
+    applied = [c for c in res["changes"] if c["status"] == "applied"]
+    assert any(c["rule"] == "sliding_extrema" for c in applied), applied
+    for c in applied:
+        assert c.get("neural") is not None, c
+        assert c["neural"]["pred_ratio"] > 0, c["neural"]
+
+
+def test_zero_llm_and_zero_preset_examples_in_codebase():
+    banned_llm_tokens = (
+        "openrouter",
+        "api.openai.com",
+        "api.groq.com",
+        "localhost:11434",
+        "/chat/completions",
+        "AIConfig",
+        "AISynthesisSummary",
+        "callOpenAICompat",
+        "run_cegis_pipeline",
+        "ai_cegis",
+    )
+    for folder in ("src", "ml"):
+        for p in (ROOT / folder).rglob("*"):
+            if p.is_file() and p.suffix in (".py", ".ts", ".tsx"):
+                txt = p.read_text()
+                for tok in banned_llm_tokens:
+                    assert tok not in txt, f"Found banned LLM token {tok!r} in {p}"
+
+    app_tsx = (ROOT / "src" / "App.tsx").read_text()
+    assert "Load example" not in app_tsx
+    assert "EXAMPLES" not in app_tsx
 
 
 if __name__ == "__main__":
@@ -295,4 +260,4 @@ if __name__ == "__main__":
         if name.startswith("test_") and callable(fn):
             fn()
             print(f"PASS: {name}")
-    print("ALL COMPILER & CEGIS TESTS PASSED!")
+    print("ALL COMPILER & NEURAL BEAM-SEARCH TESTS PASSED!")

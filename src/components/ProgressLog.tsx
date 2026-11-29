@@ -8,7 +8,6 @@ const STAGE_STYLE: Record<string, { dot: string; pill: string; label: string }> 
   run: { dot: "bg-amber-500", pill: "bg-amber-50 text-amber-700", label: "RUN" },
   bench: { dot: "bg-sky-500", pill: "bg-sky-50 text-sky-700", label: "BENCH" },
   optimize: { dot: "bg-emerald-500", pill: "bg-emerald-50 text-emerald-700", label: "OPT" },
-  ai: { dot: "bg-purple-600", pill: "bg-purple-100 text-purple-700", label: "LLM" },
   done: { dot: "bg-emerald-500", pill: "bg-emerald-100 text-emerald-800", label: "DONE" },
   error: { dot: "bg-rose-500", pill: "bg-rose-50 text-rose-700", label: "ERR" },
 };

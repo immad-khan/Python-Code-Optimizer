@@ -1,0 +1,121 @@
+{
+  "model": "Residual-GELU-MLP (44 -> 64 -> 32 -> 2)",
+  "parameter_count": 6434,
+  "split_protocol": "function-disjoint stratified by structural family (70% train / 15% val / 15% held-out test)",
+  "train": {
+    "samples": 968,
+    "r2_log2_speedup": 0.9851,
+    "mae_octaves": 0.1006,
+    "rmse_octaves": 0.2335,
+    "spearman_rho": 0.9671,
+    "pairwise_ranking_accuracy": 0.9277,
+    "beneficial_accuracy": 0.9845,
+    "beneficial_auroc": 0.9972
+  },
+  "validation": {
+    "samples": 199,
+    "r2_log2_speedup": 0.9859,
+    "mae_octaves": 0.1037,
+    "rmse_octaves": 0.2214,
+    "spearman_rho": 0.9738,
+    "pairwise_ranking_accuracy": 0.9345,
+    "beneficial_accuracy": 0.9849,
+    "beneficial_auroc": 0.9946
+  },
+  "held_out_test": {
+    "samples": 198,
+    "r2_log2_speedup": 0.9724,
+    "mae_octaves": 0.12,
+    "rmse_octaves": 0.3041,
+    "spearman_rho": 0.9635,
+    "pairwise_ranking_accuracy": 0.9492,
+    "beneficial_accuracy": 0.9798,
+    "beneficial_auroc": 0.9951
+  },
+  "held_out_examples": [
+    {
+      "family": "fam_01_twosum",
+      "rule": "pairs",
+      "measured_ratio": 34.2184,
+      "predicted_ratio": 37.99,
+      "win_prob": 1.0
+    },
+    {
+      "family": "fam_02_inline_helper",
+      "rule": "inline_helper",
+      "measured_ratio": 1.6229,
+      "predicted_ratio": 1.59,
+      "win_prob": 0.999
+    },
+    {
+      "family": "fam_04_sliding_sum",
+      "rule": "cleanup",
+      "measured_ratio": 0.9482,
+      "predicted_ratio": 0.92,
+      "win_prob": 0.0
+    },
+    {
+      "family": "fam_05_prefix_subarray",
+      "rule": "canon_reverse",
+      "measured_ratio": 0.9751,
+      "predicted_ratio": 0.95,
+      "win_prob": 0.0
+    },
+    {
+      "family": "fam_06_loop_fusion",
+      "rule": "loop_fusion",
+      "measured_ratio": 0.8312,
+      "predicted_ratio": 0.83,
+      "win_prob": 0.001
+    },
+    {
+      "family": "fam_07_membership",
+      "rule": "idioms",
+      "measured_ratio": 1.0126,
+      "predicted_ratio": 0.95,
+      "win_prob": 0.018
+    },
+    {
+      "family": "fam_09_counter",
+      "rule": "idioms",
+      "measured_ratio": 0.9867,
+      "predicted_ratio": 0.98,
+      "win_prob": 0.088
+    },
+    {
+      "family": "fam_12_memo",
+      "rule": "memo",
+      "measured_ratio": 38.9333,
+      "predicted_ratio": 27.17,
+      "win_prob": 1.0
+    },
+    {
+      "family": "fam_16_linear_scan",
+      "rule": "idioms",
+      "measured_ratio": 0.9095,
+      "predicted_ratio": 1.08,
+      "win_prob": 0.012
+    },
+    {
+      "family": "fam_17_idioms_deadbranch",
+      "rule": "cleanup",
+      "measured_ratio": 0.6277,
+      "predicted_ratio": 0.68,
+      "win_prob": 0.0
+    },
+    {
+      "family": "fam_19_tight_negatives",
+      "rule": "idioms",
+      "measured_ratio": 0.7134,
+      "predicted_ratio": 0.71,
+      "win_prob": 0.0
+    },
+    {
+      "family": "fam_20_diff_nested_eq",
+      "rule": "canon_reverse",
+      "measured_ratio": 0.6099,
+      "predicted_ratio": 0.61,
+      "win_prob": 0.0
+    }
+  ]
+}

@@ -180,14 +180,13 @@ function ChangeItem({ c }: { c: Change }) {
             </span>
           )}
           {c.rule && (
-            <span
-              className={`ml-2 rounded-full border px-2 py-0.5 font-mono text-[10px] font-medium ${
-                c.rule === "ai_cegis"
-                  ? "border-purple-200 bg-purple-100 text-purple-700"
-                  : "border-violet-200 bg-violet-50 text-violet-700"
-              }`}
-            >
-              {c.rule === "ai_cegis" ? "llm" : `rule: ${c.rule}`}
+            <span className="ml-2 rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 font-mono text-[10px] font-medium text-violet-700">
+              rule: {c.rule}
+            </span>
+          )}
+          {c.neural && (
+            <span className="ml-1.5 rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[10px] font-medium text-slate-600">
+              est. {c.neural.pred_ratio.toFixed(2)}x · p={c.neural.win_prob.toFixed(2)}
             </span>
           )}
         </span>
@@ -408,30 +407,28 @@ export function Results({ r }: { r: PipelineResult }) {
         </div>
       </div>
 
-      {r.ai_synthesis?.enabled && (
-        <div className="rounded-2xl border border-violet-200 bg-violet-50/50 px-4 py-3 text-xs">
+      {r.neural_model && (
+        <div className="rounded-2xl border border-slate-200/80 bg-white px-4 py-2.5 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="rounded-full bg-violet-600 px-2.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-white">
-                LLM Fallback
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="rounded-full border border-violet-200 bg-violet-50 px-2.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-violet-700">
+                Neural Beam Scheduler
               </span>
-              <span className="font-mono font-semibold text-slate-800">{r.ai_synthesis.model}</span>
+              <span className="font-mono text-[11px] font-medium text-slate-700">
+                {r.neural_model.architecture}
+              </span>
+              <span className="font-mono text-[10.5px] text-slate-400">
+                ({r.neural_model.parameters.toLocaleString()} params)
+              </span>
             </div>
-            <div className="font-mono text-[11px] text-slate-700">
-              {r.ai_synthesis.candidates_tested} tested ·{" "}
-              <span className="font-semibold text-emerald-700">{r.ai_synthesis.accepted_count} accepted</span> ·{" "}
-              <span className="font-semibold text-rose-600">{r.ai_synthesis.rejected_count} reverted</span>
-              {r.ai_synthesis.repaired_via_cegis > 0 && (
-                <span className="font-semibold text-violet-700"> · {r.ai_synthesis.repaired_via_cegis} repaired</span>
+            <div className="font-mono text-[11px] text-slate-600">
+              beam={r.neural_model.beam_width} · {r.neural_model.candidates_scored} scored ·{" "}
+              {r.neural_model.states_explored} states
+              {r.neural_model.branch_splits > 0 && (
+                <span className="text-violet-700"> · {r.neural_model.branch_splits} split(s)</span>
               )}
             </div>
           </div>
-          {r.ai_synthesis.note && <div className="mt-1 text-[11px] text-slate-600">{r.ai_synthesis.note}</div>}
-          {r.ai_synthesis.error && (
-            <div className="mt-1 text-[11px] font-medium text-amber-700">
-              Endpoint unreachable ({r.ai_synthesis.error}) — static optimizations remain applied above.
-            </div>
-          )}
         </div>
       )}
 
@@ -590,15 +587,13 @@ export function Results({ r }: { r: PipelineResult }) {
       {tab === "rules" && (
         <section className="space-y-4">
           <div className="veriflow-card rounded-2xl p-4">
-            {(["algorithm", "idiom", "synthesis", "advisory"] as const).map((layer) => (
+            {(["algorithm", "idiom", "advisory"] as const).map((layer) => (
               <div key={layer} className="mb-4 last:mb-0">
                 <div className="mb-1.5 text-[10.5px] font-bold uppercase tracking-wider text-violet-700">
                   {layer === "algorithm"
                     ? "Algorithmic & Interprocedural"
                     : layer === "idiom"
                     ? "Idiom, Loop Fusion & C-Pushdown"
-                    : layer === "synthesis"
-                    ? "Optional External LLM Fallback"
                     : "Advisory (Never Auto-Applied)"}
                 </div>
                 {(r.rules ?? [])
