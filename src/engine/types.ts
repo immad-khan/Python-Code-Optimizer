@@ -184,7 +184,7 @@ export interface PipelineResult {
   optimized: Variant;
   target_function: string | null;
   param_types: string[] | null;
-  input_strategy?: { list: string; secondary: string; primary: string; complete?: boolean };
+  input_strategy?: { list: string; secondary: string; primary: string; str?: string; complete?: boolean };
   changes: Change[];
   optimizer_notes: string[];
   changed: boolean;

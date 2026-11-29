@@ -41,27 +41,44 @@ def run_pipeline(source, stdin="", hints=""):
     # ---- discovery benchmark of the original (chooses sizes + adversarial input shape)
     orig_ns = r.namespace if r.ok else load_namespace(source)
     static_cx = None
+    target_shapes = {}
     orig_points, bench_err = [], None
+    fcx = None
     if target and orig_ns is not None and callable(orig_ns.get(target)):
         fcx = next((f for f in static["functions"] if f["name"] == target), None)
         static_cx = _cx_from_rank(fcx["rank"]) if fcx else None
+        target_unmemo_rec = False
+        try:
+            _tfn = next(x for x in ast.walk(tree) if isinstance(x, ast.FunctionDef) and x.name == target)
+            target_shapes = shape_map(_tfn, fn_types[target], source_tree=tree)
+            target_unmemo_rec = bool(analyzer.recursion_info(_tfn) and not analyzer.is_memoized(_tfn))
+        except Exception:
+            target_shapes = {}
         _progress("bench", f"Growth benchmark of `{target}` with generated inputs ({', '.join(fn_types[target])})")
         with _quiet():
             try:
-                strat = choose_adversarial_strategy(orig_ns.get(target), fn_types[target], exp_like=bool(static_cx and (static_cx.e or static_cx.fact)))
+                strat = choose_adversarial_strategy(orig_ns.get(target), fn_types[target],
+                                                    exp_like=bool((static_cx and (static_cx.e or static_cx.fact)) or target_unmemo_rec),
+                                                    shapes=target_shapes)
                 out["input_strategy"] = strat
-                _progress("bench", f"Adversarial input search → list: {strat['list']}, int: {strat['primary']}, scalar arg: {strat['secondary']}")
+                str_info = f", str: {strat['str']}" if strat.get("str") else ""
+                _progress("bench", f"Adversarial input search → list: {strat['list']}, int: {strat['primary']}, scalar arg: {strat['secondary']}{str_info}")
             except Exception:
                 pass
-            orig_points, bench_err = growth_benchmark(orig_ns, target, fn_types[target], static_cx, budget=0.5, label="original")
+            orig_points, bench_err = growth_benchmark(orig_ns, target, fn_types[target], static_cx,
+                                                      budget=0.5, label="original", shapes=target_shapes)
+    orig_fit = fit_growth(orig_points)
     out["original"]["bench"] = {"points": [{"n": n, "t_ms": t * 1000} for n, t in orig_points],
-                                "fit": fit_growth(orig_points), "error": bench_err}
+                                "fit": orig_fit, "error": bench_err}
+    if fcx and fcx.get("rank", 0) >= 10 and isinstance(orig_fit, dict) and orig_fit.get("label") == "O(1)":
+        warnings.append(f"Static analysis classifies `{target}` as {fcx.get('time')}, while empirical growth fit "
+                        f"measured O(1) — generated inputs likely hit an O(1) early-return path; supply `hints` to exercise worst-case inputs.")
     _phase.done("growth benchmark (original)")
 
     # ---- optimise
     _progress("optimize", "Searching for optimizations…")
     try:
-        new_src, changes, notes, skipped = optimize(source, fn_types, r.stdout, program_fast, hints=hints)
+        new_src, changes, notes, skipped = optimize(source, fn_types, r.stdout, program_fast, hints=hints, stdin=stdin)
     except Exception as e:  # noqa
         new_src, changes, notes, skipped = source, [], [f"optimizer crashed: {type(e).__name__}: {e}", traceback.format_exc()[-800:]], []
     final_ver = {"functions": [], "ok": True}
@@ -74,7 +91,12 @@ def run_pipeline(source, stdin="", hints=""):
                     with _quiet():
                         e_cap = _fn_int_cap(analyzer, fname)
                         e_exp = _fn_is_exp(analyzer, fname)
-                        rv = differential_test(source, new_src, fname, tags, n_tests=100, int_cap=e_cap, budget=0.9, slow=(0.001 if e_exp else 0.01))
+                        rv = differential_test(source, new_src, fname, tags, n_tests=100, int_cap=e_cap,
+                                               budget=0.9, slow=(0.001 if e_exp else 0.01),
+                                               hints=hints, source_tree=tree)
+                        if rv.get("inconclusive") and rv["valid"] == 0 and tags == [] and (stdin or "").strip() and program_fast and r.stdout.strip():
+                            ok_s, v_s, exc_s, msg_s = _verify_stdin_program(source, new_src, stdin, r.stdout)
+                            rv = {"ok": ok_s, "run": v_s + exc_s, "valid": v_s, "exc": exc_s, "msg": msg_s}
                     final_ver["functions"].append({"name": fname, "inputs": rv["run"], "valid": rv["valid"], "exception_parity": rv["exc"], "ok": rv["ok"], "msg": rv["msg"]})
                     if not rv["ok"]:
                         final_ver["ok"] = False
@@ -135,16 +157,25 @@ def run_pipeline(source, stdin="", hints=""):
         out["changed_count"] = 0
         out["per_function"] = []
         out["program"] = None
-        if program_fast:
+        if program_fast or not r.ok:
             try:
                 with _quiet():
                     out["program"] = compare_programs(source, source, stdin, rounds=5)
                 out["program"]["shown"] = False
-                out["program"]["message"] = "code unchanged — no comparison"
+                if r.ok:
+                    out["program"]["message"] = "code unchanged — no comparison"
             except Exception:
                 out["program"] = None
-        warnings.append("No optimizations applicable: the output is byte-for-byte the input program, so no speed-up is claimed."
-                        + (" Already optimal with respect to the rule library — no scaffold offered." if not rejected else f" ({len(rejected)} candidate rewrite(s) were tried and reverted.)"))
+        unchanged_tail = (
+            f" ({len(rejected)} candidate rewrite(s) were tried and reverted.)"
+            if rejected
+            else (
+                f" Static analysis is {static.get('overall')} — no template in the rule library matched this pattern (see Known Gaps)."
+                if (static.get("overall_rank") or 0) >= 20
+                else " Already asymptotic O(n) or better and no safe C-pushdown idiom matched — no scaffold offered."
+            )
+        )
+        warnings.append("No optimizations applicable: the output is byte-for-byte the input program, so no speed-up is claimed." + unchanged_tail)
     else:
         try:
             tree2 = set_parents(ast.parse(new_src))
@@ -156,11 +187,24 @@ def run_pipeline(source, stdin="", hints=""):
         _progress("run", "Executing optimized program…")
         r2 = run_program(new_src, stdin=stdin)
         orun, nrun = _run_json(r), _run_json(r2)
-        pt = paired_program_times(source, new_src) if (r.ok and r2.ok and program_fast) else None
+        pt = paired_program_times(source, new_src, stdin=stdin) if (r.ok and r2.ok and program_fast) else None
         if pt:
             orun, nrun = _run_json(r, pt[0]), _run_json(r2, pt[1])
+        opt_bench = {"points": [], "fit": {"label": "n/a", "r2": 0, "reliable": False}, "error": None}
+        if target and orig_points:
+            opt_ns = r2.namespace if (r2.ok and r2.namespace) else load_namespace(new_src)
+            if opt_ns is not None and callable(opt_ns.get(target)):
+                fcx2 = next((f for f in static2["functions"] if f["name"] == target), None)
+                scx2 = _cx_from_rank(fcx2["rank"]) if fcx2 else static_cx
+                with _quiet():
+                    opt_pts, opt_berr = growth_benchmark(
+                        opt_ns, target, fn_types[target], scx2,
+                        sizes=[n for n, _ in orig_points], budget=0.35, label="optimized", shapes=target_shapes
+                    )
+                opt_bench = {"points": [{"n": n, "t_ms": t * 1000} for n, t in opt_pts],
+                             "fit": fit_growth(opt_pts), "error": opt_berr}
         out["original"]["run"] = orun
-        out["optimized"] = {"code": new_src, "static": static2, "run": nrun}
+        out["optimized"] = {"code": new_src, "static": static2, "run": nrun, "bench": opt_bench}
         out["output_match"] = bool(r.ok and r2.ok and r.stdout == r2.stdout)
         if not r.ok or not r2.ok:
             out["output_status"] = "error"
@@ -193,7 +237,7 @@ def run_pipeline(source, stdin="", hints=""):
         rows = {}
         try:
             with _quiet():
-                rows = bench_changed(source, new_src, changed_names, fn_types, hints, sizes_by_fn, budget=1.5)
+                rows = bench_changed(source, new_src, changed_names, fn_types, hints, sizes_by_fn, budget=1.5, stdin=stdin)
         except Exception as e:  # noqa
             notes.append(f"per-function benchmark failed: {type(e).__name__}: {e}")
         changed_set = set(changed_names)
