@@ -677,7 +677,88 @@ class StaticAnalyzer:
                 return Cx(len(iter_node.args) or 2)
         return CN
 
-    def while_count(self, node):
+    def _is_amortized_inner_while(self, node, fn):
+        """Recognize amortized O(1) inner `while` loops inside a single outer `for` loop:
+          1) Monotonic stack/deque: `while dq and ...: dq.pop()` where `dq` gets O(1) pushes per outer step.
+          2) Monotone two-pointer: `while ...: left += 1` where `left` is never reset inside the outer `for`."""
+        if fn is None:
+            return False
+        loops = enclosing_loops(node)
+        if len(loops) != 1 or not isinstance(loops[0], ast.For):
+            return False
+        outer_for = loops[0]
+        test_ids = node_names(node.test)
+        # Map bound-method aliases (`_pop = dq.pop`, `_ap = dq.append`) inside `fn`
+        pop_alias, push_alias = {}, {}
+        for st in ast.walk(fn):
+            if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+                v = st.value
+                if isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name):
+                    if v.attr in ("pop", "popleft"):
+                        pop_alias[st.targets[0].id] = v.value.id
+                    elif v.attr in ("append", "appendleft"):
+                        push_alias[st.targets[0].id] = v.value.id
+
+        def _popped_container(stmt):
+            call = None
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                call = stmt.value
+            elif isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call):
+                call = stmt.value
+            if call is None or call.args or call.keywords:
+                return None
+            if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name) and call.func.attr in ("pop", "popleft"):
+                return call.func.value.id
+            if isinstance(call.func, ast.Name) and call.func.id in pop_alias:
+                return pop_alias[call.func.id]
+            return None
+
+        # Check Case 1: unconditional pop at top level of `while` body
+        for st in node.body:
+            stk = _popped_container(st)
+            if stk and stk in test_ids:
+                # Ensure `stk` is not pushed inside `node` and not reset inside `outer_for`
+                reassigned_in_for = any(
+                    isinstance(x, ast.Assign) and any(isinstance(t, ast.Name) and t.id == stk for t in x.targets)
+                    for x in ast.walk(outer_for)
+                )
+                pushed_in_while = any(
+                    isinstance(x, ast.Call) and (
+                        (isinstance(x.func, ast.Attribute) and isinstance(x.func.value, ast.Name) and x.func.value.id == stk and x.func.attr in ("append", "appendleft", "extend"))
+                        or (isinstance(x.func, ast.Name) and push_alias.get(x.func.id) == stk)
+                    )
+                    for x in ast.walk(node)
+                )
+                if not reassigned_in_for and not pushed_in_while:
+                    return True
+
+        # Check Case 2: unconditional monotone pointer increment `left += 1`
+        for st in node.body:
+            ptr = None
+            if isinstance(st, ast.AugAssign) and isinstance(st.target, ast.Name) and isinstance(st.op, ast.Add) \
+                    and is_const_int(st.value) and st.value.value >= 1:
+                ptr = st.target.id
+            if ptr and ptr in test_ids:
+                bad_writes = 0
+                for x in ast.walk(outer_for):
+                    if x is st:
+                        continue
+                    if isinstance(x, ast.Assign) and any(isinstance(t, ast.Name) and t.id == ptr for t in x.targets):
+                        bad_writes += 1
+                    elif isinstance(x, ast.AugAssign) and isinstance(x.target, ast.Name) and x.target.id == ptr:
+                        bad_writes += 1
+                if bad_writes == 0:
+                    return True
+        return False
+
+    def while_count(self, node, fn=None):
+        if self._is_amortized_inner_while(node, fn):
+            if fn is not None:
+                notes = self.fn_notes.setdefault(fn.name, [])
+                msg = "amortized O(1) inner while loop (monotonic stack/deque or two-pointer)"
+                if msg not in notes:
+                    notes.append(msg)
+            return C1
         test_names = node_names(node.test)
         src_body = node.body
         log_like = False
@@ -746,7 +827,7 @@ class StaticAnalyzer:
                 return C1
             return CN
         if isinstance(rhs, ast.Constant):
-            return C1 if not isinstance(rhs.value, str) else CN
+            return C1
         if isinstance(rhs, (ast.List, ast.Tuple)):
             return C1
         return CN
@@ -838,7 +919,7 @@ class StaticAnalyzer:
                 cost = cost | Cx(fact=True)
             return cost
         if isinstance(s, ast.While):
-            return (self.while_count(s) * (self.stmts_cost(s.body, fn) | self.expr_cost(s.test, fn))) | self.stmts_cost(s.orelse, fn)
+            return (self.while_count(s, fn) * (self.stmts_cost(s.body, fn) | self.expr_cost(s.test, fn))) | self.stmts_cost(s.orelse, fn)
         if isinstance(s, ast.If):
             return self.expr_cost(s.test, fn) | self.stmts_cost(s.body, fn) | self.stmts_cost(s.orelse, fn)
         if isinstance(s, (ast.With, ast.Try)):
@@ -1501,9 +1582,9 @@ def _normalize(v):
 
 
 
-def _short(v):
+def _short(v, limit=60):
     s = repr(v)
-    return s if len(s) < 60 else s[:57] + "..."
+    return s if len(s) < limit else s[:max(10, limit - 3)] + "..."
 
 
 # ==========================================================================
@@ -2257,35 +2338,49 @@ def differential_test(orig_code, new_code, fn_name, tags, n_tests=120, int_cap=N
             (kb, rb), outb = _run_isolated(with_deadline(fb, fb_cap), a2)
         except _Deadline:
             st["msg"] = f"optimized version exceeded {fb_cap:.2f}s on {_short(args)} where the original finished"
+            st["counterexample"] = {"kind": "timeout", "args": _short(args, 180), "expected": _short(ra, 120), "actual": f"<timeout > {fb_cap:.2f}s>"}
             return st
         st["run"] += 1
         if ka == "exc" or kb == "exc":
             if ka != kb:
                 which = "original raised %s but optimized returned" % ra if ka == "exc" else "optimized raised %s where original returned" % rb
                 st["msg"] = f"{which} on {_short(args)}"
+                st["counterexample"] = {
+                    "kind": "exception_mismatch",
+                    "args": _short(args, 180),
+                    "expected": f"raises {ra}" if ka == "exc" else _short(ra, 120),
+                    "actual": f"raises {rb}" if kb == "exc" else _short(rb, 120),
+                }
                 return st
             if ra != rb:
                 st["msg"] = f"exception type changed on {_short(args)}: {ra} vs {rb}"
+                st["counterexample"] = {"kind": "exception_type", "args": _short(args, 180), "expected": f"raises {ra}", "actual": f"raises {rb}"}
                 return st
             if outa != outb:
                 st["msg"] = f"stdout differs on a run where both raise ({ra}) on {_short(args)}"
+                st["counterexample"] = {"kind": "stdout_mismatch", "args": _short(args, 180), "expected": _short(outa, 120), "actual": _short(outb, 120)}
                 return st
             if not strict_equal(a1, a2):
                 st["msg"] = f"argument mutation differs on a run where both raise ({ra}) on {_short(args)}"
+                st["counterexample"] = {"kind": "mutation_mismatch", "args": _short(args, 180), "expected": _short(a1, 120), "actual": _short(a2, 120)}
                 return st
             st["exc"] += 1
             continue
         if not _strict_returns(ra, rb):
             st["msg"] = f"return mismatch on {_short(args)}: {_short(ra)} vs {_short(rb)}"
+            st["counterexample"] = {"kind": "return_mismatch", "args": _short(args, 180), "expected": _short(ra, 120), "actual": _short(rb, 120)}
             return st
         if outa != outb:
             st["msg"] = f"stdout differs on {_short(args)}"
+            st["counterexample"] = {"kind": "stdout_mismatch", "args": _short(args, 180), "expected": _short(outa, 120), "actual": _short(outb, 120)}
             return st
         if not strict_equal(a1, a2):
             st["msg"] = f"argument mutation differs on {_short(args)}"
+            st["counterexample"] = {"kind": "mutation_mismatch", "args": _short(args, 180), "expected": _short(a1, 120), "actual": _short(a2, 120)}
             return st
         if _globals_snapshot(na) != g0a or _globals_snapshot(nb) != g0b:
             st["msg"] = f"module globals changed after the call on {_short(args)}"
+            st["counterexample"] = {"kind": "globals_mutated", "args": _short(args, 180), "expected": "unchanged globals", "actual": "globals mutated"}
             return st
         st["valid"] += 1
     if st["valid"] < min_valid:
