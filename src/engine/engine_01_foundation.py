@@ -271,14 +271,13 @@ def infer_param_types(fn, tree, source_calls):
                 tags[a.arg] = "float"
             elif "set" in ann:
                 tags[a.arg] = "set"
-    # 2) literal arguments at call sites
+    # 2) literal arguments at call sites (including simple `[c] * k` constant repeats)
     for call in source_calls.get(fn.name, []):
         for i, arg in enumerate(call.args):
             if i >= len(params) or params[i] in tags:
                 continue
-            try:
-                val = ast.literal_eval(arg)
-            except Exception:
+            ok_val, val = _eval_call_arg(arg)
+            if not ok_val:
                 continue
             tags[params[i]] = _tag_of_value(val)
     # 3) usage inside function body
@@ -306,6 +305,25 @@ def infer_param_types(fn, tree, source_calls):
         else:
             tags[p] = "int"
     return [tags[p] for p in params]
+
+
+def _eval_call_arg(node):
+    """Safely evaluate literal call-site arguments, plus bounded `const_seq * int_const` repeats."""
+    try:
+        return True, ast.literal_eval(node)
+    except Exception:
+        pass
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        for seq_node, cnt_node in ((node.left, node.right), (node.right, node.left)):
+            try:
+                cnt = ast.literal_eval(cnt_node)
+                seq = ast.literal_eval(seq_node)
+            except Exception:
+                continue
+            if isinstance(cnt, int) and not isinstance(cnt, bool) and 0 <= cnt <= 64 and isinstance(seq, (list, tuple, str)):
+                if len(seq) * cnt <= 256:
+                    return True, seq * cnt
+    return False, None
 
 
 def _tag_of_value(val):
@@ -382,10 +400,58 @@ def _make_palindrome_str(n, rng):
     mid = rng.choice(letters) if n % 2 else ""
     return half + mid + half[::-1]
 
+
+def _make_alpha_str(mode, alpha, n, rng):
+    """Build a benchmark string of length ~n from an AST-inferred character alphabet (e.g. '<>', '()[]{}')."""
+    if n <= 0 or not alpha:
+        return STR_STRATEGIES["random"](n, rng)
+    if len(alpha) == 1:
+        return alpha[0] * n
+    c0, c1 = alpha[0], alpha[1]
+    even_n = n if n < 2 else (n - (n & 1))
+    if mode == "alpha_alt":
+        unit = alpha if len(alpha) % 2 == 0 else (c0 + c1)
+        reps = even_n // len(unit)
+        rem = even_n - reps * len(unit)
+        return unit * reps + (c0 * (rem // 2) + c1 * (rem - rem // 2))
+    if mode == "alpha_nested":
+        h = even_n // 2
+        return c0 * h + c1 * (even_n - h)
+    if mode == "alpha_blocks":
+        blk_h = 6
+        blk = c0 * blk_h + c1 * blk_h
+        reps = even_n // len(blk)
+        rem = even_n - reps * len(blk)
+        return blk * reps + c0 * (rem // 2) + c1 * (rem - rem // 2)
+    if mode == "alpha_dyck":
+        out = []
+        bal = 0
+        for idx in range(even_n):
+            rem = even_n - idx
+            if bal == 0:
+                out.append(c0)
+                bal += 1
+            elif bal >= rem:
+                out.append(c1)
+                bal -= 1
+            elif rng.random() < 0.5:
+                out.append(c0)
+                bal += 1
+            else:
+                out.append(c1)
+                bal -= 1
+        return "".join(out)
+    return "".join(rng.choice(alpha) for _ in range(n))
+
+
 STR_STRATEGIES = {
     "random": lambda n, rng: "".join(rng.choice("abcdefghij") for _ in range(n)),
     "palindrome": _make_palindrome_str,
     "words": lambda n, rng: " ".join("".join(rng.choice("abcdef") for _ in range(rng.randint(2, 6))) for _ in range(max(1, n // 5))),
+    "alpha_blocks": lambda n, rng: _make_alpha_str("alpha_blocks", "<>", n, rng),
+    "alpha_dyck": lambda n, rng: _make_alpha_str("alpha_dyck", "<>", n, rng),
+    "alpha_nested": lambda n, rng: _make_alpha_str("alpha_nested", "<>", n, rng),
+    "alpha_alt": lambda n, rng: _make_alpha_str("alpha_alt", "<>", n, rng),
 }
 
 STRATEGY = {"secondary": "half", "primary": "n", "list": "unique", "str": "random"}
@@ -395,7 +461,7 @@ def set_strategy(**kw):
     STRATEGY.update(kw)
 
 
-def make_value(tag, n, rng, secondary=False):
+def make_value(tag, n, rng, secondary=False, alpha=None):
     if tag == "int":
         if secondary:
             return SECONDARY_STRATEGIES[STRATEGY["secondary"]](n)
@@ -407,7 +473,12 @@ def make_value(tag, n, rng, secondary=False):
     if tag == "strlist":
         return ["".join(rng.choice("abcdefgh") for _ in range(rng.randint(1, 6))) for _ in range(n)]
     if tag == "str":
-        return STR_STRATEGIES.get(STRATEGY.get("str", "random"), STR_STRATEGIES["random"])(n, rng)
+        s_mode = STRATEGY.get("str", "random")
+        if s_mode.startswith("alpha_") and alpha:
+            return _make_alpha_str(s_mode, alpha, n, rng)
+        if s_mode.startswith("alpha_"):
+            return STR_STRATEGIES["random"](n, rng)
+        return STR_STRATEGIES.get(s_mode, STR_STRATEGIES["random"])(n, rng)
     if tag == "matrix":
         m = max(1, int(math.sqrt(n)))
         return [[rng.randint(0, 9) for _ in range(m)] for _ in range(m)]
@@ -509,7 +580,8 @@ def make_args(tags, n, seed, shapes=None):
             graph_by_arg[i] = graph
             args.append(graph)
         else:
-            v = make_value(t, n, rng)
+            alpha = (shapes or {}).get("_alpha%d" % i) if t == "str" else None
+            v = make_value(t, n, rng, alpha=alpha)
             if isinstance(v, list) and v:
                 span = len(v)
             args.append(v)
@@ -1240,16 +1312,22 @@ def with_deadline(fn, seconds):
     return wrapper
 
 
-def choose_adversarial_strategy(fn, tags, exp_like=False):
+def choose_adversarial_strategy(fn, tags, exp_like=False, shapes=None):
     """Adversarial input search: try several input shapes at a calibration size and
     keep the combination that makes the function work hardest (≈ worst case).
     The chosen strategy is reused for the optimized code so both see identical inputs."""
     has_collection = any(t in ("list", "str", "matrix", "dict", "set", "strlist") for t in tags)
     has_int = any(t in ("int", "float") for t in tags)
     has_list = "list" in tags
+    has_str = "str" in tags
+    has_alpha = bool(shapes and any((shapes.get("_alpha%d" % i)) for i, t in enumerate(tags) if t == "str"))
     list_opts = list(LIST_STRATEGIES) if has_list else ["unique"]
     sec_opts = list(SECONDARY_STRATEGIES) if (has_collection and has_int) else ["half"]
     prim_opts = list(PRIMARY_INT_STRATEGIES) if (has_int and not has_collection) else ["n"]
+    if has_str:
+        str_opts = ["alpha_blocks", "alpha_dyck", "alpha_nested", "alpha_alt", "random", "palindrome"] if has_alpha else ["random", "palindrome", "words"]
+    else:
+        str_opts = ["random"]
     n = 12 if exp_like else 64
     best, best_t = None, -1.0
     scored = []
@@ -1257,18 +1335,19 @@ def choose_adversarial_strategy(fn, tags, exp_like=False):
     for lo in list_opts:
         for so in sec_opts:
             for po in prim_opts:
-                if time.perf_counter() > deadline:
-                    break
-                set_strategy(list=lo, secondary=so, primary=po)
-                try:
-                    with_deadline(fn, 0.4)(*make_args(tags, n, 1000 + n))   # probe: skip inputs that explode
-                    fn(*make_args(tags, n, 1000 + n))                      # warm-up so the first candidate is not penalised
-                    t = time_call(fn, lambda: make_args(tags, n, 1000 + n), min_time=0.003, max_reps=150)
-                except (Exception, _Deadline):
-                    continue
-                scored.append((t, (lo, so, po)))
-                if t > best_t * 1.05:
-                    best, best_t = (lo, so, po), t
+                for sto in str_opts:
+                    if time.perf_counter() > deadline:
+                        break
+                    set_strategy(list=lo, secondary=so, primary=po, str=sto)
+                    try:
+                        with_deadline(fn, 0.4)(*make_args(tags, n, 1000 + n, shapes))   # probe: skip inputs that explode
+                        fn(*make_args(tags, n, 1000 + n, shapes))                      # warm-up so the first candidate is not penalised
+                        t = time_call(fn, lambda: make_args(tags, n, 1000 + n, shapes), min_time=0.003, max_reps=150)
+                    except (Exception, _Deadline):
+                        continue
+                    scored.append((t, (lo, so, po, sto)))
+                    if t > best_t * 1.05:
+                        best, best_t = (lo, so, po, sto), t
     # Small sizes are dominated by per-call overhead (e.g. a window of size 1 makes many cheap calls).
     # Re-time the top candidates at a larger size, where the asymptotic work dominates, and keep the slowest there.
     if not exp_like and len(scored) > 1:
@@ -1279,10 +1358,10 @@ def choose_adversarial_strategy(fn, tags, exp_like=False):
         for cand in top:
             if time.perf_counter() > stop2:
                 break
-            set_strategy(list=cand[0], secondary=cand[1], primary=cand[2])
+            set_strategy(list=cand[0], secondary=cand[1], primary=cand[2], str=cand[3])
             try:
-                with_deadline(fn, 0.25)(*make_args(tags, n2, 1000 + n2))
-                t2 = time_call(fn, lambda: make_args(tags, n2, 1000 + n2), min_time=0.003, max_reps=50)
+                with_deadline(fn, 0.25)(*make_args(tags, n2, 1000 + n2, shapes))
+                t2 = time_call(fn, lambda: make_args(tags, n2, 1000 + n2, shapes), min_time=0.003, max_reps=50)
             except (Exception, _Deadline):
                 continue
             if t2 > best2_t:
@@ -1290,12 +1369,12 @@ def choose_adversarial_strategy(fn, tags, exp_like=False):
         if best2 is not None:
             best = best2
     if best is None:
-        best = ("reversed", "big", "n")
-    set_strategy(list=best[0], secondary=best[1], primary=best[2])
-    return {"list": best[0], "secondary": best[1], "primary": best[2], "complete": time.perf_counter() <= deadline}
+        best = ("reversed", "big", "n", "alpha_blocks" if has_alpha else "random")
+    set_strategy(list=best[0], secondary=best[1], primary=best[2], str=best[3])
+    return {"list": best[0], "secondary": best[1], "primary": best[2], "str": best[3], "complete": time.perf_counter() <= deadline}
 
 
-def growth_benchmark(ns, fn_name, tags, static_cx, budget=1.2, sizes=None, label="original", start_points=None):
+def growth_benchmark(ns, fn_name, tags, static_cx, budget=1.2, sizes=None, label="original", start_points=None, shapes=None):
     """Benchmark function at increasing sizes; returns list of {n, t_ms}."""
     fn = ns.get(fn_name)
     if not callable(fn):
@@ -1351,9 +1430,17 @@ def growth_benchmark(ns, fn_name, tags, static_cx, budget=1.2, sizes=None, label
                 if pred > 0.4:
                     break
         def factory(n=n):
-            return make_args(tags, n, 1000 + n)
+            return make_args(tags, n, 1000 + n, shapes)
         try:
+            rem_b = max(0.05, min(0.35, budget - (time.perf_counter() - start)))
+            with_deadline(fn, rem_b)(*factory())
             t = time_call(fn, factory)
+        except _Deadline:
+            if not points and n > 6 and not exp_like:
+                exp_like = True
+                n = 4
+                continue
+            break
         except (TypeError, AttributeError, ValueError) as te:
             repaired = probe_signature_prioritized(fn, tags)
             if repaired != tags:
@@ -1475,7 +1562,7 @@ SHAPE_KEY = "_arg%d"
 def _list_for(tag, shape, k, test_idx, rng, cap=None):
     """ordered pool of adversarial list contents"""
     k = min(k, cap) if cap else k
-    mode = test_idx % 14
+    mode = test_idx % 15
     if mode == 0:
         items = []
     elif mode == 1:
@@ -1502,9 +1589,11 @@ def _list_for(tag, shape, k, test_idx, rng, cap=None):
         items = [[1], [2], [1]] + [[1]] * max(0, k - 3)
     elif mode == 12:
         items = [1, "1", 1.0, None, b"x"][:max(0, k)]
+    elif mode == 13:
+        items = [0.1] * max(10, k)
     else:
         items = [rng.randint(-3, 6) for _ in range(k)]
-    items = items[:k] if k else (items if mode in (0,) else [])
+    items = items[:k] if (k and mode != 13) else (items if mode in (0, 13) else [])
     if shape == "matrix":
         return [[x] for x in items]
     if shape == "pairs":
@@ -1526,27 +1615,99 @@ def make_graph(k, rng, dense=False):
     return g
 
 
+def _mutate_seed_value(val, rng, mut_idx):
+    if isinstance(val, list) and val:
+        out = list(val)
+        if isinstance(out[0], int) and not isinstance(out[0], bool):
+            j = rng.randrange(len(out))
+            out[j] = out[j] + rng.randint(-5, 9)
+        elif mut_idx % 2 == 0:
+            out = out + out[:max(1, len(out) // 2)]
+        else:
+            out = list(reversed(out))
+        return out
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val + rng.randint(-2, 2)
+    if isinstance(val, str):
+        m = mut_idx % 6
+        if m == 0:
+            return val + val
+        if m == 1:
+            return val[::-1]
+        if m == 2 and val:
+            return val[:1] + val + val[-1:]
+        if m == 3 and val:
+            return val[:-1]
+        if m == 4:
+            return val + "x"
+        if val and len(set(val)) >= 2:
+            chars = list(val)
+            j = rng.randrange(len(chars))
+            alt = [c for c in sorted(set(val)) if c != chars[j]]
+            chars[j] = alt[0]
+            return "".join(chars)
+        return val + (val[:1] or "a")
+    return val
+
+
+def _domain_str_for(alpha, n, test_idx, rng):
+    """Adversarial + valid strings built from an AST-extracted character alphabet."""
+    general = ["", "a", "aa", "ab", "aba", "racecar", "A man, a plan, a canal: Panama", None,
+               "élan", "日本語日", "12321", "hello world", " a ", "   ", "No 'x' in Nixon"]
+    if not alpha or test_idx % 5 == 0:
+        return general[(test_idx // 5 if alpha else test_idx) % len(general)]
+    k = max(1, min(8, n if n > 0 else (test_idx % 6 + 1)))
+    if len(alpha) == 1:
+        c0 = alpha[0]
+        opts = ["", c0, c0 * k, c0 * k + "x", "x" + c0 * k]
+        return opts[test_idx % len(opts)]
+    c0, c1 = alpha[0], alpha[1]
+    slot = test_idx % 12
+    if slot == 0:
+        return ""
+    if slot == 1:
+        return alpha[(test_idx // 12) % len(alpha)]
+    if slot == 2:
+        return c0 + c1
+    if slot == 3:
+        return c1 + c0
+    if slot == 4:
+        return (c0 + c1) * k
+    if slot == 5:
+        return c0 * k + c1 * k
+    if slot == 6:
+        return c0 + (c0 + c1) * k + c1
+    if slot == 7:
+        return (c0 + c1) * k + c1 + c0 + (c0 + c1) * max(1, k - 1)
+    if slot == 8:
+        return (c0 + c1) * k + c0
+    if slot == 9:
+        return c0 * (k + 1) + c1 * max(0, k - 1)
+    if slot == 10:
+        return c0 * k + "x" + c1 * max(0, k - 1)
+    return "".join(rng.choice(alpha) for _ in range(max(1, min(12, 2 * k))))
+
+
 def make_small_args(tags, seed, test_idx=0, int_cap=None, hints=None, shapes=None, fn_name=None):
     """One test input.  Hints ADD to the pool: test 0 is the first hint verbatim, then every 4th test
-    is a lightly mutated hint; everything else comes from the adversarial pool."""
+    is a lightly mutated seed; harvested doctest/call seeds supplement when hints are absent."""
     rng = random.Random(seed)
-    seeds = parse_hint_calls(hints, fn_name, len(tags)) if (fn_name and hints) else []
-    if seeds:
-        if test_idx == 0:
-            return copy.deepcopy(seeds[0])
-        if test_idx % 4 == 0:
-            base = copy.deepcopy(seeds[(test_idx // 4) % len(seeds)])
-            try:
-                i = rng.randrange(len(base))
-                if isinstance(base[i], list) and base[i]:
-                    base[i] = list(base[i])
-                    if isinstance(base[i][0], int):
-                        base[i][0] = rng.randint(-5, 9)
-                elif isinstance(base[i], int) and not isinstance(base[i], bool):
-                    base[i] = base[i] + rng.randint(-2, 2)
-            except Exception:
-                pass
-            return base
+    hint_seeds = parse_hint_calls(hints, fn_name, len(tags)) if (fn_name and hints) else []
+    doc_seeds = list((shapes or {}).get("_seeds") or [])
+    seeds = hint_seeds + [s for s in doc_seeds if s not in hint_seeds]
+    if hint_seeds and test_idx == 0:
+        return copy.deepcopy(hint_seeds[0])
+    if not hint_seeds and doc_seeds and test_idx < min(len(doc_seeds), 6):
+        return copy.deepcopy(doc_seeds[test_idx])
+    if seeds and test_idx > 0 and test_idx % 4 == 0:
+        mut_idx = test_idx // 4
+        base = copy.deepcopy(seeds[mut_idx % len(seeds)])
+        try:
+            i = rng.randrange(len(base))
+            base[i] = _mutate_seed_value(base[i], rng, mut_idx)
+        except Exception:
+            pass
+        return base
     sizes = [0, 1, 2, 3, 4, 5, 6, 8]
     n = sizes[test_idx % len(sizes)] + (test_idx // len(sizes)) % 4
     if int_cap:
@@ -1585,8 +1746,7 @@ def make_small_args(tags, seed, test_idx=0, int_cap=None, hints=None, shapes=Non
         elif t == "bool":
             out.append(bool(test_idx % 2))
         elif t == "str":
-            out.append(["", "a", "aa", "ab", "aba", "racecar", "A man, a plan, a canal: Panama", None,
-                        "élan", "日本語日", "12321", "hello world", " a ", "   ", "No 'x' in Nixon"][test_idx % 15])
+            out.append(_domain_str_for((shapes or {}).get("_alpha%d" % i), n, test_idx, rng))
         elif t == "bytes":
             out.append([b"", b"abc", b"\x00\x01"][test_idx % 3])
         elif t == "any":
@@ -1627,7 +1787,7 @@ def _usage_tag(fn, p):
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Subscript) and is_name(n.func.value.value, p) \
                 and n.func.attr in ("append", "add", "extend"):
             return "dict"                      # adj[u].append(v)  -> graph
-        if isinstance(n, ast.For) and isinstance(n.iter, ast.Subscript) and is_name(n.iter.value, p):
+        if isinstance(n, ast.For) and isinstance(n.iter, ast.Subscript) and is_name(n.iter.value, p) and not isinstance(n.iter.slice, ast.Slice):
             return "dict"                      # for v in adj[u]   -> graph
         if isinstance(n, ast.Call) and is_name(n.func, "len") and n.args and isinstance(n.args[0], ast.Subscript) and is_name(n.args[0].value, p):
             return "dict"                      # len(adj[u])
@@ -1670,7 +1830,7 @@ def shape_hints(fn):
     return shapes
 
 
-def shape_map(fn, tags=None):
+def shape_map(fn, tags=None, source_tree=None):
     """{SHAPE_KEY % index: shape} for both generators (differential tests AND benchmarks).
 
     Shapes come from structure, not names:
@@ -1732,6 +1892,155 @@ def shape_map(fn, tags=None):
         for i, a in enumerate(params):
             if a.arg in reachable and out[SHAPE_KEY % i] is None:
                 out[SHAPE_KEY % i] = "node"
+    alphabets = extract_param_alphabets(fn)
+    for i, alpha in alphabets.items():
+        if alpha:
+            out["_alpha%d" % i] = alpha
+    seeds = extract_docstring_calls(fn)
+    if source_tree is not None:
+        for s in extract_module_calls(source_tree, fn.name, len(params)):
+            if s not in seeds:
+                seeds.append(s)
+    if seeds:
+        out["_seeds"] = seeds
+    return out
+
+
+def _add_alpha_chars(acc, s):
+    if isinstance(s, str) and 1 <= len(s) <= 12:
+        for ch in s:
+            if ch not in acc and len(acc) < 16:
+                acc.append(ch)
+
+
+def _collect_str_consts(node, acc):
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        _add_alpha_chars(acc, node.value)
+    elif isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        for e in node.elts:
+            if isinstance(e, ast.Constant) and isinstance(e.value, str):
+                _add_alpha_chars(acc, e.value)
+
+
+def extract_param_alphabets(fn):
+    """Extract per-parameter character alphabets from AST comparisons, memberships, dict tables, and str methods."""
+    params = [a.arg for a in fn.args.args]
+    if not params:
+        return {}
+    # Map local aliases `s = param` and element variables `for ch in param:` / `ch = param[i]`
+    seq_owner = {p: idx for idx, p in enumerate(params)}
+    elem_owner = {}
+    dict_chars = {}
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+            tgt = n.targets[0].id
+            v = n.value
+            if isinstance(v, ast.Name) and v.id in seq_owner and tgt not in seq_owner:
+                seq_owner[tgt] = seq_owner[v.id]
+            elif isinstance(v, ast.Subscript) and isinstance(v.value, ast.Name) and v.value.id in seq_owner and not isinstance(v.slice, ast.Slice):
+                elem_owner[tgt] = seq_owner[v.id]
+            elif isinstance(v, ast.Dict):
+                dc = []
+                for k, val in zip(v.keys, v.values):
+                    if k is not None:
+                        _collect_str_consts(k, dc)
+                    if val is not None:
+                        _collect_str_consts(val, dc)
+                if dc:
+                    dict_chars[tgt] = "".join(dc)
+        elif isinstance(n, ast.For):
+            it = n.iter
+            if isinstance(it, ast.Name) and it.id in seq_owner and isinstance(n.target, ast.Name):
+                elem_owner[n.target.id] = seq_owner[it.id]
+            elif isinstance(it, ast.Call) and is_name(it.func, "enumerate") and len(it.args) >= 1 and isinstance(it.args[0], ast.Name) \
+                    and it.args[0].id in seq_owner and isinstance(n.target, ast.Tuple) and len(n.target.elts) == 2 and isinstance(n.target.elts[1], ast.Name):
+                elem_owner[n.target.elts[1].id] = seq_owner[it.args[0].id]
+
+    def _elem_param_idx(expr):
+        if isinstance(expr, ast.Name) and expr.id in elem_owner:
+            return elem_owner[expr.id]
+        if isinstance(expr, ast.Subscript) and isinstance(expr.value, ast.Name) and expr.value.id in seq_owner and not isinstance(expr.slice, ast.Slice):
+            return seq_owner[expr.value.id]
+        return None
+
+    alphas = {idx: [] for idx in range(len(params))}
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Compare):
+            operands = [n.left] + list(n.comparators)
+            for a, b in zip(operands, operands[1:]):
+                pa, pb = _elem_param_idx(a), _elem_param_idx(b)
+                if pa is not None:
+                    _collect_str_consts(b, alphas[pa])
+                    if isinstance(b, ast.Name) and b.id in dict_chars:
+                        _add_alpha_chars(alphas[pa], dict_chars[b.id])
+                if pb is not None:
+                    _collect_str_consts(a, alphas[pb])
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
+            recv = n.func.value
+            if isinstance(recv, ast.Name) and recv.id in seq_owner and n.func.attr in (
+                    "count", "find", "rfind", "index", "rindex", "strip", "lstrip", "rstrip", "startswith", "endswith", "replace"):
+                if n.args:
+                    _collect_str_consts(n.args[0], alphas[seq_owner[recv.id]])
+            elif isinstance(recv, ast.Name) and recv.id in dict_chars and n.func.attr == "get" and n.args:
+                pe = _elem_param_idx(n.args[0])
+                if pe is not None:
+                    _add_alpha_chars(alphas[pe], dict_chars[recv.id])
+        elif isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id in dict_chars:
+            pe = _elem_param_idx(n.slice)
+            if pe is not None:
+                _add_alpha_chars(alphas[pe], dict_chars[n.value.id])
+    return {idx: "".join(chars) for idx, chars in alphas.items() if chars}
+
+
+def extract_docstring_calls(fn):
+    """Harvest `>>> fn(...)` doctest calls from `fn`'s docstring as seed inputs."""
+    doc = ast.get_docstring(fn)
+    if not doc:
+        return []
+    arity = len(fn.args.args)
+    snippets = []
+    cur = []
+    for line in doc.splitlines():
+        s = line.lstrip()
+        if s.startswith(">>>"):
+            if cur:
+                snippets.append("\n".join(cur))
+            cur = [s[3:].lstrip()]
+        elif s.startswith("...") and cur:
+            cur.append(s[3:].lstrip())
+        elif cur:
+            snippets.append("\n".join(cur))
+            cur = []
+    if cur:
+        snippets.append("\n".join(cur))
+    out = []
+    for snip in snippets:
+        for args in parse_hint_calls(snip, fn.name, arity):
+            if args not in out:
+                out.append(args)
+    return out
+
+
+def extract_module_calls(tree, fn_name, arity):
+    """Harvest literal top-level / assert call arguments for `fn_name` from `tree`."""
+    out = []
+    if tree is None:
+        return out
+    for s in getattr(tree, "body", []):
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        for n in ast.walk(s):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == fn_name and len(n.args) == arity and not n.keywords:
+                vals = []
+                ok = True
+                for a in n.args:
+                    ok_a, v = _eval_call_arg(a)
+                    if not ok_a:
+                        ok = False
+                        break
+                    vals.append(v)
+                if ok and vals not in out:
+                    out.append(vals)
     return out
 
 
@@ -1746,10 +2055,16 @@ def parse_hint_calls(hints, fn_name, arity):
         return out
     for n in ast.walk(tree):
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == fn_name and len(n.args) == arity and not n.keywords:
-            try:
-                out.append([ast.literal_eval(a) for a in n.args])
-            except Exception:
-                continue
+            vals = []
+            ok = True
+            for a in n.args:
+                ok_a, v = _eval_call_arg(a)
+                if not ok_a:
+                    ok = False
+                    break
+                vals.append(v)
+            if ok:
+                out.append(vals)
     return out
 
 
@@ -1900,12 +2215,13 @@ def differential_test(orig_code, new_code, fn_name, tags, n_tests=120, int_cap=N
     try:
         tree_a = source_tree if source_tree is not None else set_parents(ast.parse(orig_code))
         fn_a = next(n for n in ast.walk(tree_a) if isinstance(n, ast.FunctionDef) and n.name == fn_name)
-        shapes = shape_map(fn_a, tags)
+        shapes = shape_map(fn_a, tags, source_tree=tree_a)
     except Exception:
         shapes = {}
     for f in (fa, fb):
         if hasattr(f, "cache_clear"):
             f.cache_clear()
+    eff_per_call = min(per_call, max(0.06, budget * 0.12))
     t_start = time.perf_counter()
     best_ok = 0   # largest int input that completed quickly: timeouts shrink the cap toward this
     for i in range(n_tests * 3):
@@ -1918,7 +2234,7 @@ def differential_test(orig_code, new_code, fn_name, tags, n_tests=120, int_cap=N
         g0a, g0b = _globals_snapshot(na), _globals_snapshot(nb)
         t_call = time.perf_counter()
         try:
-            (ka, ra), outa = _run_isolated(with_deadline(fa, per_call), a1)
+            (ka, ra), outa = _run_isolated(with_deadline(fa, eff_per_call), a1)
         except _Deadline:
             # the original itself is too slow on this input: drop the cap to the largest size known
             # to complete quickly (geometric shrink, not -1: 2**64 - 1 is still unusable) and skip it
@@ -1936,10 +2252,11 @@ def differential_test(orig_code, new_code, fn_name, tags, n_tests=120, int_cap=N
         for f in (fa, fb):
             if hasattr(f, "cache_clear"):
                 f.cache_clear()
+        fb_cap = max(eff_per_call * 1.5, dt * 3.0)
         try:
-            (kb, rb), outb = _run_isolated(with_deadline(fb, per_call), a2)
+            (kb, rb), outb = _run_isolated(with_deadline(fb, fb_cap), a2)
         except _Deadline:
-            st["msg"] = f"optimized version exceeded {per_call}s on {_short(args)} where the original finished"
+            st["msg"] = f"optimized version exceeded {fb_cap:.2f}s on {_short(args)} where the original finished"
             return st
         st["run"] += 1
         if ka == "exc" or kb == "exc":
@@ -2052,7 +2369,33 @@ def bench_pair(fa, fb, argsets, rounds=15, warm=3, min_sample=0.004, ns_a=None, 
             "rounds": rounds}
 
 
-def bench_changed(orig_src, new_src, changed, fn_types, hints, sizes_by_fn, budget=1.5):
+def _scale_stdin_for_bench(stdin, target_n):
+    lines = [ln.strip() for ln in (stdin or "").strip().splitlines() if ln.strip()]
+    if len(lines) == 2:
+        try:
+            hdr = [int(t) for t in lines[0].split()]
+            xs = [int(t) for t in lines[1].split()]
+            if hdr and hdr[0] == len(xs) and xs:
+                rep = (xs * ((target_n // len(xs)) + 1))[:target_n]
+                new_hdr = " ".join([str(target_n)] + [str(v) for v in hdr[1:]])
+                return f"{new_hdr}\n{' '.join(str(v) for v in rep)}\n", target_n
+        except ValueError:
+            pass
+    return stdin, 1
+
+
+def _wrap_stdin_callable(fn):
+    def _runner(stdin_payload):
+        old_in, old_out = sys.stdin, sys.stdout
+        sys.stdin, sys.stdout = io.StringIO(stdin_payload), io.StringIO()
+        try:
+            return fn()
+        finally:
+            sys.stdin, sys.stdout = old_in, old_out
+    return _runner
+
+
+def bench_changed(orig_src, new_src, changed, fn_types, hints, sizes_by_fn, budget=1.5, stdin=""):
     """One honest measurement per CHANGED function, with a per-function time budget.
     `a` / `b` are real per-call seconds; the A/A control times the original against a second,
     freshly compiled copy of itself.  A function that could not be measured records WHY:
@@ -2076,21 +2419,37 @@ def bench_changed(orig_src, new_src, changed, fn_types, hints, sizes_by_fn, budg
                 rows[name] = {"error": "no valid inputs (function missing from a namespace)"}
                 continue
             tags = probe_signature_prioritized(fa, fn_types.get(name, []))
+            if tags == [] and (stdin or "").strip():
+                try:
+                    w_fa, w_fb, w_fa2 = _wrap_stdin_callable(fa), _wrap_stdin_callable(fb), _wrap_stdin_callable(fa2)
+                    s_in, eff_n = _scale_stdin_for_bench(stdin, 64)
+                    with_deadline(w_fa, 0.4)(s_in)
+                    argsets = [[s_in] for _ in range(4)]
+                    left = max(0.3, budget - (time.perf_counter() - t_fn))
+                    row = bench_pair(w_fa, w_fb, argsets, rounds=11, ns_a=na, ns_b=nb, budget=left * 0.6)
+                    left = max(0.2, budget - (time.perf_counter() - t_fn))
+                    aa = bench_pair(w_fa, w_fa2, argsets, rounds=7, ns_a=na, ns_b=naa, budget=left * 0.7)
+                    rows[name] = {"n": eff_n, **row, "aa": aa, "aa_dev": abs((aa.get("ratio") or 1.0) - 1.0)}
+                except Exception as e:  # noqa
+                    rows[name] = {"error": f"no valid inputs ({type(e).__name__})"}
+                continue
             try:
-                _t = set_parents(ast.parse(defs_only_source(orig_src)))
-                _fn = next(x for x in ast.walk(_t) if isinstance(x, ast.FunctionDef) and x.name == name)
-                _shapes = shape_map(_fn, tags)     # the same shapes the differential tests use
+                _full_t = set_parents(ast.parse(orig_src))
+                _fn = next(x for x in ast.walk(_full_t) if isinstance(x, ast.FunctionDef) and x.name == name)
+                _shapes = shape_map(_fn, tags, source_tree=_full_t)     # the same shapes the differential tests use
             except Exception:
                 _shapes = {}
-            sizes = sorted({int(x) for x in (sizes_by_fn.get(name) or [64, 256]) if 0 < int(x) <= 4096}) or [64]
+            sizes = sorted({int(x) for x in (sizes_by_fn.get(name) or [64, 256, 1024]) if 0 < int(x) <= 4096}) or [64]
             size = None
             for cand in sizes:
                 if time.perf_counter() - t_fn > budget * 0.6:
                     break
                 try:
+                    t0_c = time.perf_counter()
                     with_deadline(fa, 0.4)(*copy.deepcopy(make_args(tags, cand, 4242, _shapes)))
+                    dt_c = time.perf_counter() - t0_c
                     size = cand
-                    if cand >= 128:
+                    if cand >= (1024 if dt_c < 0.0001 else 128):
                         break
                 except (Exception, _Deadline):
                     continue

@@ -2504,15 +2504,17 @@ def _median(xs):
     return xs[k // 2] if k % 2 else 0.5 * (xs[k // 2 - 1] + xs[k // 2])
 
 
-def calibrate_n(fn, tags, target=0.003, start=16, cap=4096, exp_like=False):
+def calibrate_n(fn, tags, target=0.003, start=16, cap=4096, exp_like=False, shapes=None):
     n = 6 if exp_like else start
     cap = 20 if exp_like else cap
     while n <= cap:
         try:
-            a = make_args(tags, n, 1000 + n)
+            a = make_args(tags, n, 1000 + n, shapes)
             t0 = time.perf_counter()
-            fn(*a)
+            with_deadline(fn, 0.15)(*a)
             dt = time.perf_counter() - t0
+        except _Deadline:
+            return max(4, n // 2) if n > 4 else None
         except Exception:
             return None
         if dt >= target:
@@ -2521,11 +2523,11 @@ def calibrate_n(fn, tags, target=0.003, start=16, cap=4096, exp_like=False):
     return min(n, cap)
 
 
-def _guard_argsets(tags, n):
+def _guard_argsets(tags, n, shapes=None):
     """Small, deterministic argset pool for in-loop regression guards.
     bench_pair deepcopies every call, so the same logical inputs are safe to reuse."""
     n = max(1, int(n))
-    return [make_args(tags, n, 1000 + n + j) for j in range(4)]
+    return [make_args(tags, n, 1000 + n + j, shapes) for j in range(4)]
 
 
 def ab_guard(cur_src, new_src, fn_name, tags, exp_like=False):
@@ -2541,10 +2543,16 @@ def ab_guard(cur_src, new_src, fn_name, tags, exp_like=False):
         if not callable(fa) or not callable(fb):
             return None
         tags = probe_signature_prioritized(fa, tags)
-        n = calibrate_n(fa, tags, exp_like=exp_like)
+        try:
+            _gt = set_parents(ast.parse(cur_src))
+            _gfn = next(x for x in ast.walk(_gt) if isinstance(x, ast.FunctionDef) and x.name == fn_name)
+            shapes = shape_map(_gfn, tags, source_tree=_gt)
+        except Exception:
+            shapes = {}
+        n = calibrate_n(fa, tags, exp_like=exp_like, shapes=shapes)
         if n is None:
             return None
-        argsets = _guard_argsets(tags, n)
+        argsets = _guard_argsets(tags, n, shapes=shapes)
         # Guard profile: same primitive/discipline as bench_pair, cheaper budget.
         row = bench_pair(fa, fb, argsets, rounds=5, warm=1, min_sample=0.003,
                          ns_a=na, ns_b=nb, budget=0.35)

@@ -30,6 +30,12 @@ RULES = [
     {"id": "canon_revrange", "layer": "idiom", "name": "Sorted index list → reversed range", "desc": "list(range(n)); sort(reverse=True) → range(n-1,-1,-1)."},
     {"id": "canon_diagonal", "layer": "algorithm", "name": "Diagonal nested loop → single loop", "desc": "for i: for j: if i == j: … → one O(n) pass."},
     {"id": "palindrome_general", "layer": "algorithm", "name": "Palindrome idiom (provenance-based)", "desc": "A == B where A, B derive from one sequence with opposite orientation → root == root[::-1]; hoists through copies."},
+    {"id": "bracket_balance", "layer": "idiom", "name": "Bracket / Dyck loop → C string scan",
+     "desc": "Counter or stack bracket-matching loops (`<>`, `()`, `[]`, `{}`) → O(1) parity/endpoint checks + C `count`/`replace`/`find` scan."},
+    {"id": "char_check", "layer": "idiom", "name": "Character-set loop → C lstrip / fastsearch",
+     "desc": "Per-character membership validation loops over strings → C-level `lstrip` / substring search."},
+    {"id": "linear_scan", "layer": "idiom", "name": "Linear max/min/count/find → C builtins",
+     "desc": "Manual `max`/`min` scans, element-equality counting, and first-index search loops → `max`/`min`/`.count()`/`.find()`/`.index()`."},
     {"id": "cleanup", "layer": "idiom", "name": "Cleanup", "desc": "if X: return True/False → return X; temp-before-return; unused pure assignments."},
     {"id": "idioms", "layer": "idiom", "name": "Loop idioms", "desc": "append→comprehension, accumulate→sum, flag→any."},
     {"id": "fast_io", "layer": "advisory", "name": "Fast input() (advice only)", "desc": "Never applied automatically: sys.stdin.readline keeps the newline and returns '' at EOF."},
@@ -1445,12 +1451,736 @@ def _set_rewrite_tree(tree):
     _REWRITE_TREE["tree"] = tree
 
 
+def _fn_doc_and_stmts(fn):
+    if fn.body and isinstance(fn.body[0], ast.Expr) and isinstance(fn.body[0].value, ast.Constant) and isinstance(fn.body[0].value.value, str):
+        return [copy.deepcopy(fn.body[0])], fn.body[1:]
+    return [], fn.body
+
+
+def _first_exec_stmt(fn):
+    if not fn or not fn.body:
+        return None
+    _, stmts = _fn_doc_and_stmts(fn)
+    return stmts[0] if stmts else None
+
+
+def _is_1char_const(node):
+    return isinstance(node, ast.Constant) and isinstance(node.value, str) and len(node.value) == 1
+
+
+def _match_ch_eq(test, ch_name):
+    if isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq):
+        L, R = test.left, test.comparators[0]
+        if is_name(L, ch_name) and _is_1char_const(R):
+            return R.value
+        if is_name(R, ch_name) and _is_1char_const(L):
+            return L.value
+    return None
+
+
+def _is_inc1(stmt, var):
+    if isinstance(stmt, ast.AugAssign) and is_name(stmt.target, var) and isinstance(stmt.op, ast.Add) and is_const_int(stmt.value) and stmt.value.value == 1:
+        return True
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and is_name(stmt.targets[0], var) and isinstance(stmt.value, ast.BinOp) and isinstance(stmt.value.op, ast.Add):
+        a, b = stmt.value.left, stmt.value.right
+        return (is_name(a, var) and is_const_int(b) and b.value == 1) or (is_name(b, var) and is_const_int(a) and a.value == 1)
+    return False
+
+
+def _is_dec1(stmt, var):
+    if isinstance(stmt, ast.AugAssign) and is_name(stmt.target, var) and isinstance(stmt.op, ast.Sub) and is_const_int(stmt.value) and stmt.value.value == 1:
+        return True
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and is_name(stmt.targets[0], var) and isinstance(stmt.value, ast.BinOp) and isinstance(stmt.value.op, ast.Sub):
+        return is_name(stmt.value.left, var) and is_const_int(stmt.value.right) and stmt.value.right.value == 1
+    return False
+
+
+def _is_ret_bool(stmt, val):
+    return isinstance(stmt, ast.Return) and isinstance(stmt.value, ast.Constant) and stmt.value.value is val
+
+
+def _is_underflow_guard(stmt, bal):
+    """`if bal < 0: return False` | `if bal == -1: return False` | `if 0 > bal: return False`."""
+    if not (isinstance(stmt, ast.If) and not stmt.orelse and len(stmt.body) == 1 and _is_ret_bool(stmt.body[0], False)):
+        return False
+    t = stmt.test
+    if not (isinstance(t, ast.Compare) and len(t.ops) == 1):
+        return False
+    L, op, R = t.left, t.ops[0], t.comparators[0]
+    if is_name(L, bal) and isinstance(op, ast.Lt) and is_const_int(R) and R.value == 0:
+        return True
+    if is_name(R, bal) and isinstance(op, ast.Gt) and is_const_int(L) and L.value == 0:
+        return True
+    neg1 = (isinstance(R, ast.UnaryOp) and isinstance(R.op, ast.USub) and is_const_int(R.operand) and R.operand.value == 1) or (is_const_int(R) and R.value == -1)
+    if is_name(L, bal) and isinstance(op, (ast.Eq, ast.LtE)) and neg1:
+        return True
+    return False
+
+
+def _is_pre_dec_guard(stmt, bal):
+    """`if bal == 0: return False` | `if bal <= 0: return False` | `if bal < 1: return False` | `if not bal: return False`."""
+    if not (isinstance(stmt, ast.If) and not stmt.orelse and len(stmt.body) == 1 and _is_ret_bool(stmt.body[0], False)):
+        return False
+    t = stmt.test
+    if isinstance(t, ast.UnaryOp) and isinstance(t.op, ast.Not) and is_name(t.operand, bal):
+        return True
+    if isinstance(t, ast.Compare) and len(t.ops) == 1:
+        L, op, R = t.left, t.ops[0], t.comparators[0]
+        if is_name(L, bal) and isinstance(op, (ast.Eq, ast.LtE)) and is_const_int(R) and R.value == 0:
+            return True
+        if is_name(L, bal) and isinstance(op, ast.Lt) and is_const_int(R) and R.value == 1:
+            return True
+    return False
+
+
+def _matches_zero_return_tail(tail, var, is_stack=False):
+    def _is_zero_expr(e):
+        if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.Not) and is_name(e.operand, var):
+            return True
+        if isinstance(e, ast.Compare) and len(e.ops) == 1 and isinstance(e.ops[0], ast.Eq):
+            L, R = e.left, e.comparators[0]
+            if not is_stack:
+                return (is_name(L, var) and is_const_int(R) and R.value == 0) or (is_name(R, var) and is_const_int(L) and L.value == 0)
+            if (isinstance(L, ast.List) and not L.elts and is_name(R, var)) or (isinstance(R, ast.List) and not R.elts and is_name(L, var)):
+                return True
+            if isinstance(L, ast.Call) and is_name(L.func, "len") and len(L.args) == 1 and is_name(L.args[0], var) and is_const_int(R) and R.value == 0:
+                return True
+            if isinstance(R, ast.Call) and is_name(R.func, "len") and len(R.args) == 1 and is_name(R.args[0], var) and is_const_int(L) and L.value == 0:
+                return True
+        return False
+
+    def _is_nonzero_expr(e):
+        if is_name(e, var):
+            return True
+        if isinstance(e, ast.Compare) and len(e.ops) == 1 and isinstance(e.ops[0], (ast.NotEq, ast.Gt)):
+            L, R = e.left, e.comparators[0]
+            if not is_stack and is_name(L, var) and is_const_int(R) and R.value == 0:
+                return True
+            if is_stack and isinstance(L, ast.Call) and is_name(L.func, "len") and len(L.args) == 1 and is_name(L.args[0], var) and is_const_int(R) and R.value == 0:
+                return True
+        return False
+
+    if len(tail) == 1 and isinstance(tail[0], ast.Return) and tail[0].value is not None:
+        return _is_zero_expr(tail[0].value)
+    if len(tail) == 2 and isinstance(tail[0], ast.If) and not tail[0].orelse and len(tail[0].body) == 1:
+        if _is_ret_bool(tail[0].body[0], True) and _is_ret_bool(tail[1], False):
+            return _is_zero_expr(tail[0].test)
+        if _is_ret_bool(tail[0].body[0], False) and _is_ret_bool(tail[1], True):
+            return _is_nonzero_expr(tail[0].test)
+    return False
+
+
+def _parse_else_strictness(orelse):
+    if not orelse:
+        return False
+    if len(orelse) == 1 and isinstance(orelse[0], (ast.Pass, ast.Continue)):
+        return False
+    if len(orelse) == 1 and _is_ret_bool(orelse[0], False):
+        return True
+    return None
+
+
+def _match_single_bracket_fn(stmts):
+    """Recognize counter-based or stack-based single-pair delimiter validation -> (seq, open_ch, close_ch, strict_chars, mode) or None."""
+    if len(stmts) not in (3, 4):
+        return None
+    init, lp = stmts[0], stmts[1]
+    tail = stmts[2:]
+    if not (isinstance(init, ast.Assign) and len(init.targets) == 1 and isinstance(init.targets[0], ast.Name)):
+        return None
+    if not (isinstance(lp, ast.For) and isinstance(lp.target, ast.Name) and isinstance(lp.iter, ast.Name) and not lp.orelse):
+        return None
+    var = init.targets[0].id
+    ch = lp.target.id
+    seq = lp.iter.id
+    if len({var, ch, seq}) != 3 or seq in names_written(lp):
+        return None
+    # Mode 1: counter `bal = 0`
+    if isinstance(init.value, ast.Constant) and type(init.value.value) is int and init.value.value == 0:
+        if not _matches_zero_return_tail(tail, var, is_stack=False):
+            return None
+        trailing_guard = False
+        if len(lp.body) == 2 and _is_underflow_guard(lp.body[1], var):
+            trailing_guard = True
+            iff = lp.body[0]
+        elif len(lp.body) == 1:
+            iff = lp.body[0]
+        else:
+            return None
+        if not (isinstance(iff, ast.If) and len(iff.orelse) == 1 and isinstance(iff.orelse[0], ast.If)):
+            return None
+        elif_node = iff.orelse[0]
+        c1, c2 = _match_ch_eq(iff.test, ch), _match_ch_eq(elif_node.test, ch)
+        if not c1 or not c2 or c1 == c2:
+            return None
+        strict_chars = _parse_else_strictness(elif_node.orelse)
+        if strict_chars is None:
+            return None
+        for open_c, open_body, close_c, close_body in ((c1, iff.body, c2, elif_node.body), (c2, elif_node.body, c1, iff.body)):
+            if len(open_body) == 1 and _is_inc1(open_body[0], var):
+                ok_close = False
+                if trailing_guard and len(close_body) == 1 and _is_dec1(close_body[0], var):
+                    ok_close = True
+                elif not trailing_guard and len(close_body) == 2 and _is_dec1(close_body[0], var) and _is_underflow_guard(close_body[1], var):
+                    ok_close = True
+                elif not trailing_guard and len(close_body) == 2 and _is_pre_dec_guard(close_body[0], var) and _is_dec1(close_body[1], var):
+                    ok_close = True
+                if ok_close:
+                    return (seq, open_c, close_c, strict_chars, "counter")
+        return None
+    # Mode 2: stack `stk = []`
+    if isinstance(init.value, ast.List) and not init.value.elts:
+        if not _matches_zero_return_tail(tail, var, is_stack=True):
+            return None
+        if len(lp.body) != 1 or not (isinstance(lp.body[0], ast.If) and len(lp.body[0].orelse) == 1 and isinstance(lp.body[0].orelse[0], ast.If)):
+            return None
+        iff = lp.body[0]
+        elif_node = iff.orelse[0]
+        c1, c2 = _match_ch_eq(iff.test, ch), _match_ch_eq(elif_node.test, ch)
+        if not c1 or not c2 or c1 == c2:
+            return None
+        strict_chars = _parse_else_strictness(elif_node.orelse)
+        if strict_chars is None:
+            return None
+
+        def _is_push(body):
+            return (len(body) == 1 and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Call)
+                    and call_name(body[0].value) == ".append" and is_name(body[0].value.func.value, var)
+                    and len(body[0].value.args) == 1 and _pure(body[0].value.args[0]))
+
+        def _is_pop_stmt(st):
+            return (isinstance(st, ast.Expr) and isinstance(st.value, ast.Call)
+                    and call_name(st.value) == ".pop" and is_name(st.value.func.value, var) and not st.value.args)
+
+        def _is_empty_stk(test):
+            if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and is_name(test.operand, var):
+                return True
+            if isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq):
+                L, R = test.left, test.comparators[0]
+                if isinstance(L, ast.Call) and is_name(L.func, "len") and len(L.args) == 1 and is_name(L.args[0], var) and is_const_int(R) and R.value == 0:
+                    return True
+                if isinstance(R, ast.List) and not R.elts and is_name(L, var):
+                    return True
+            return False
+
+        def _is_pop_branch(body):
+            if len(body) == 2 and isinstance(body[0], ast.If) and not body[0].orelse and len(body[0].body) == 1 \
+                    and _is_ret_bool(body[0].body[0], False) and _is_empty_stk(body[0].test) and _is_pop_stmt(body[1]):
+                return True
+            if len(body) == 1 and isinstance(body[0], ast.If) and len(body[0].body) == 1 and len(body[0].orelse) == 1 \
+                    and _is_ret_bool(body[0].body[0], False) and _is_empty_stk(body[0].test) and _is_pop_stmt(body[0].orelse[0]):
+                return True
+            return False
+
+        for open_c, open_body, close_c, close_body in ((c1, iff.body, c2, elif_node.body), (c2, elif_node.body, c1, iff.body)):
+            if _is_push(open_body) and _is_pop_branch(close_body):
+                return (seq, open_c, close_c, strict_chars, "stack")
+    return None
+
+
+def _build_single_bracket_fast_src(seq, open_c, close_c, strict_chars, used):
+    vn = _fresh("_n", used)
+    vhalf = _fresh("_half", used)
+    vs = _fresh("_s", used)
+    vns = _fresh("_ns", used)
+    vr = _fresh("_r", used)
+    vbal = _fresh("_bal", used)
+    vpos = _fresh("_pos", used)
+    vm = _fresh("_m", used)
+    vfind = _fresh("_find", used)
+    vcnt = _fresh("_cnt", used)
+    vj = _fresh("_j", used)
+    vk = _fresh("_k", used)
+    vc = _fresh("_c", used)
+    o_lit, c_lit, pair_lit = repr(open_c), repr(close_c), repr(open_c + close_c)
+    dyck_core = (
+        f"{vs} = {seq}\n"
+        f"for {vr} in range(8):\n"
+        f"    if not {vs}:\n"
+        f"        return True\n"
+        f"    if {vs}[0] != {o_lit} or {vs}[-1] != {c_lit}:\n"
+        f"        return False\n"
+        f"    {vns} = {vs}.replace({pair_lit}, '')\n"
+        f"    if len({vs}) - len({vns}) <= 32 or len({vns}) * 6 > len({vs}) * 5:\n"
+        f"        {vs} = {vns}\n"
+        f"        break\n"
+        f"    {vs} = {vns}\n"
+        f"if not {vs}:\n"
+        f"    return True\n"
+        f"{vbal} = 0\n"
+        f"{vpos} = 0\n"
+        f"{vm} = len({vs})\n"
+        f"{vfind} = {vs}.find\n"
+        f"while {vpos} < {vm}:\n"
+        f"    {vj} = {vfind}({c_lit}, {vpos})\n"
+        f"    if {vj} == -1:\n"
+        f"        return False\n"
+        f"    {vbal} += {vj} - {vpos}\n"
+        f"    {vk} = {vfind}({o_lit}, {vj})\n"
+        f"    if {vk} == -1:\n"
+        f"        return {vbal} == {vm} - {vj}\n"
+        f"    {vbal} -= {vk} - {vj}\n"
+        f"    if {vbal} < 0:\n"
+        f"        return False\n"
+        f"    {vpos} = {vk}\n"
+        f"return {vbal} == 0"
+    )
+    if strict_chars:
+        return (
+            f"{vn} = len({seq})\n"
+            f"if {vn} & 1:\n"
+            f"    return False\n"
+            f"if {vn} == 0:\n"
+            f"    return True\n"
+            f"if {seq}[0] != {o_lit} or {seq}[-1] != {c_lit}:\n"
+            f"    return False\n"
+            f"{vhalf} = {vn} >> 1\n"
+            f"if {seq}.count({o_lit}) != {vhalf} or {seq}.count({c_lit}) != {vhalf}:\n"
+            f"    return False\n"
+            + dyck_core
+        )
+    indented_dyck = "\n".join("    " + line for line in dyck_core.splitlines())
+    return (
+        f"{vc} = {seq}.count({o_lit})\n"
+        f"if {vc} != {seq}.count({c_lit}):\n"
+        f"    return False\n"
+        f"if {vc} == 0:\n"
+        f"    return True\n"
+        f"if {vc} * 2 == len({seq}):\n"
+        + indented_dyck + "\n"
+        f"{vbal} = 0\n"
+        f"{vpos} = 0\n"
+        f"{vfind} = {seq}.find\n"
+        f"{vcnt} = {seq}.count\n"
+        f"while True:\n"
+        f"    {vj} = {vfind}({c_lit}, {vpos})\n"
+        f"    if {vj} == -1:\n"
+        f"        return True\n"
+        f"    {vbal} += {vcnt}({o_lit}, {vpos}, {vj}) - 1\n"
+        f"    if {vbal} < 0:\n"
+        f"        return False\n"
+        f"    {vpos} = {vj} + 1"
+    )
+
+
+def _match_multi_bracket_fn(stmts):
+    """Recognize dict+stack multi-pair strict bracket validation (e.g. `()[]{}`) -> (seq, [(open_c, close_c), ...], loop_idx) or None."""
+    if len(stmts) not in (4, 5):
+        return None
+    s0, s1, lp = stmts[0], stmts[1], stmts[2]
+    tail = stmts[3:]
+    if not (isinstance(lp, ast.For) and isinstance(lp.target, ast.Name) and isinstance(lp.iter, ast.Name) and not lp.orelse):
+        return None
+    seq = lp.iter.id
+    if seq in names_written(lp):
+        return None
+    dict_stmt = stk_stmt = None
+    for st in (s0, s1):
+        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+            if isinstance(st.value, ast.Dict):
+                dict_stmt = st
+            elif isinstance(st.value, ast.List) and not st.value.elts:
+                stk_stmt = st
+    if dict_stmt is None or stk_stmt is None:
+        return None
+    stk = stk_stmt.targets[0].id
+    mp = dict_stmt.targets[0].id
+    if len({stk, mp, seq, lp.target.id}) != 4 or not _matches_zero_return_tail(tail, stk, is_stack=True):
+        return None
+    d = dict_stmt.value
+    if not (2 <= len(d.keys) <= 6) or any(k is None or v is None for k, v in zip(d.keys, d.values)):
+        return None
+    if not all(_is_1char_const(k) and _is_1char_const(v) for k, v in zip(d.keys, d.values)):
+        return None
+    ks = [k.value for k in d.keys]
+    vs = [v.value for v in d.values]
+    if len(set(ks)) != len(ks) or len(set(vs)) != len(vs) or (set(ks) & set(vs)):
+        return None
+    # Determine whether dict maps close->open (`if ch in mp: ... pop`) or open->close (`if ch in mp: stk.append(...)`)
+    src_lp = ast.unparse(lp)
+    if ".append(" not in src_lp or ".pop(" not in src_lp or "return False" not in src_lp:
+        return None
+    # Require strict invalid-char rejection: an explicit `return False` in an else branch or membership check on the other side
+    has_else_false = any(isinstance(n, ast.If) and len(n.orelse) == 1 and _is_ret_bool(n.orelse[0], False) for n in ast.walk(lp))
+    if not has_else_false:
+        return None
+    # Detect orientation by checking whether `ch in mp` guards `.append` (open->close) or `.pop` (close->open)
+    pairs = None
+    for if_n in ast.walk(lp):
+        if isinstance(if_n, ast.If):
+            t_src = ast.unparse(if_n.test)
+            b_src = _stmts_src(if_n.body)
+            if mp in t_src and "not in" not in t_src:
+                if f"{stk}.append" in b_src and f"{stk}.pop" not in b_src:
+                    pairs = list(zip(ks, vs))
+                    break
+                if f"{stk}.pop" in b_src and f"{stk}.append" not in b_src:
+                    pairs = list(zip(vs, ks))
+                    break
+    if not pairs:
+        return None
+    return (seq, pairs)
+
+
+def t_bracket_balance(tree):
+    """Rewrite character-by-character bracket/Dyck validation loops into O(1) parity/endpoint guards + C string scans."""
+    changes = []
+    for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        doc_stmts, stmts = _fn_doc_and_stmts(fn)
+        if not stmts or (isinstance(stmts[0], ast.If) and _is_guard_test(stmts[0].test) and stmts[0].orelse):
+            continue
+        used = _all_names(tree)
+        m1 = _match_single_bracket_fn(stmts)
+        if m1 is not None:
+            seq, open_c, close_c, strict_chars, mode = m1
+            fast_src = _build_single_bracket_fast_src(seq, open_c, close_c, strict_chars, used)
+            fast_body = ast.parse(fast_src).body
+            slow_body = copy.deepcopy(stmts)
+            guarded = ast.fix_missing_locations(ast.If(
+                test=ast.parse(f"isinstance({seq}, str)", mode="eval").body,
+                body=fast_body,
+                orelse=slow_body,
+            ))
+            new_body = doc_stmts + [guarded]
+            pair_disp = f"{open_c}{close_c}"
+            kind_tag = "complexity" if mode == "stack" else "constant"
+            detail = (
+                f"Replaces the per-character Python loop for `{pair_disp}` validation with O(1) length/endpoint checks, "
+                f"C-level `str.count` frequency validation, bounded geometric `str.replace({pair_disp!r}, '')` reduction, "
+                f"and run-by-run `str.find` scanning (keeping the original loop as a non-`str` fallback)."
+            )
+            changes.append(("fn_body", fn.name, (fn.name, new_body), Change(
+                f"Accelerate `{pair_disp}` bracket balance loop with C string primitives (`str` fast path)",
+                detail, fn.name, _stmts_src(stmts), _stmts_src([guarded]), kind=kind_tag)))
+            continue
+        m2 = _match_multi_bracket_fn(stmts)
+        if m2 is not None:
+            seq, pairs = m2
+            vn = _fresh("_n", used)
+            vs = _fresh("_s", used)
+            vns = _fresh("_ns", used)
+            vr = _fresh("_r", used)
+            cnt_vars = [_fresh(f"_c{idx}", used) for idx in range(len(pairs))]
+            cnt_lines = [f"{cv} = {seq}.count({o!r})" for cv, (o, _) in zip(cnt_vars, pairs)]
+            mismatch_terms = [f"{cv} != {seq}.count({c!r})" for cv, (_, c) in zip(cnt_vars, pairs)]
+            sum_expr = " + ".join(cnt_vars)
+            mismatch_terms.append(f"({sum_expr}) * 2 != {vn}")
+            opens_tuple = repr(tuple(o for o, _ in pairs))
+            closes_tuple = repr(tuple(c for _, c in pairs))
+            rep_chain = f"{vs}"
+            for o, c in pairs:
+                rep_chain += f".replace({(o + c)!r}, '')"
+            residual_stmts = copy.deepcopy(stmts)
+            # Redirect the residual `for ch in seq:` loop to iterate over shrunk `vs`
+            residual_stmts[2].iter = ast.Name(id=vs, ctx=ast.Load())
+            fast_prefix = (
+                f"{vn} = len({seq})\n"
+                f"if {vn} & 1:\n"
+                f"    return False\n"
+                f"if {vn} == 0:\n"
+                f"    return True\n"
+                f"if {seq}[0] not in {opens_tuple} or {seq}[-1] not in {closes_tuple}:\n"
+                f"    return False\n"
+                + "\n".join(cnt_lines) + "\n"
+                + f"if {' or '.join(mismatch_terms)}:\n"
+                + "    return False\n"
+                + f"{vs} = {seq}\n"
+                + f"for {vr} in range(8):\n"
+                + f"    if not {vs}:\n"
+                + "        return True\n"
+                + f"    {vns} = {rep_chain}\n"
+                + f"    if len({vs}) - len({vns}) <= 32 or len({vns}) * 6 > len({vs}) * 5:\n"
+                + f"        {vs} = {vns}\n"
+                + "        break\n"
+                + f"    {vs} = {vns}\n"
+                + f"if not {vs}:\n"
+                + "    return True\n"
+            )
+            fast_body = ast.parse(fast_prefix).body + residual_stmts
+            guarded = ast.fix_missing_locations(ast.If(
+                test=ast.parse(f"isinstance({seq}, str)", mode="eval").body,
+                body=fast_body,
+                orelse=copy.deepcopy(stmts),
+            ))
+            new_body = doc_stmts + [guarded]
+            pairs_disp = "".join(o + c for o, c in pairs)
+            changes.append(("fn_body", fn.name, (fn.name, new_body), Change(
+                f"Accelerate `{pairs_disp}` multi-bracket stack loop with C `count`/`replace` pre-reduction",
+                "Uses O(1) parity/endpoint checks, C `str.count` pair validation, and bounded geometric `str.replace` reduction before running the stack on any remaining characters.",
+                fn.name, _stmts_src(stmts), _stmts_src([guarded]), kind="constant")))
+    return changes
+
+
+def _extract_1char_set_from_collection(node):
+    if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value:
+        out = []
+        for c in node.value:
+            if c not in out:
+                out.append(c)
+        return "".join(out)
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)) and node.elts:
+        out = []
+        for e in node.elts:
+            if not (isinstance(e, ast.Constant) and isinstance(e.value, str)):
+                return None
+            if len(e.value) == 1 and e.value not in out:
+                out.append(e.value)
+        return "".join(out) if out else None
+    return None
+
+
+def _match_char_pred(test, ch):
+    """Return ('in'|'not_in', chars_str) if `test` is a pure membership predicate on 1-char `ch`."""
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        sub = _match_char_pred(test.operand, ch)
+        if sub:
+            return ("not_in" if sub[0] == "in" else "in", sub[1])
+        return None
+    if isinstance(test, ast.Compare) and len(test.ops) == 1:
+        op, L, R = test.ops[0], test.left, test.comparators[0]
+        if isinstance(op, (ast.In, ast.NotIn)) and is_name(L, ch):
+            chars = _extract_1char_set_from_collection(R)
+            if chars:
+                return ("in" if isinstance(op, ast.In) else "not_in", chars)
+        if isinstance(op, (ast.Eq, ast.NotEq)):
+            c = _match_ch_eq(ast.Compare(left=L, ops=[ast.Eq()], comparators=[R]), ch)
+            if c is not None:
+                return ("in" if isinstance(op, ast.Eq) else "not_in", c)
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):
+        chars = []
+        for v in test.values:
+            sub = _match_char_pred(v, ch)
+            if not sub or sub[0] != "in":
+                return None
+            for c in sub[1]:
+                if c not in chars:
+                    chars.append(c)
+        return ("in", "".join(chars)) if chars else None
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        chars = []
+        for v in test.values:
+            sub = _match_char_pred(v, ch)
+            if not sub or sub[0] != "not_in":
+                return None
+            for c in sub[1]:
+                if c not in chars:
+                    chars.append(c)
+        return ("not_in", "".join(chars)) if chars else None
+    return None
+
+
+def t_char_validation(tree):
+    """Rewrite per-character allowed-set validation loops on strings into C `lstrip` / `in` checks."""
+    changes = []
+    for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        doc_stmts, stmts = _fn_doc_and_stmts(fn)
+        if len(stmts) != 2 or not (isinstance(stmts[0], ast.For) and isinstance(stmts[1], ast.Return)):
+            continue
+        lp, ret_end = stmts[0], stmts[1]
+        if not (isinstance(lp.target, ast.Name) and isinstance(lp.iter, ast.Name) and not lp.orelse):
+            continue
+        if not (isinstance(ret_end.value, ast.Constant) and isinstance(ret_end.value.value, bool)):
+            continue
+        end_bool = ret_end.value.value
+        ch, seq = lp.target.id, lp.iter.id
+        if ch == seq or len(lp.body) != 1 or not isinstance(lp.body[0], ast.If):
+            continue
+        iff = lp.body[0]
+        pred = _match_char_pred(iff.test, ch)
+        if pred is None:
+            continue
+        kind_p, chars = pred
+        fast_expr = None
+        if not iff.orelse and len(iff.body) == 1 and _is_ret_bool(iff.body[0], not end_bool):
+            if end_bool is True and kind_p == "not_in":
+                fast_expr = f"not {seq}.lstrip({chars!r})"
+            elif end_bool is False and kind_p == "not_in":
+                fast_expr = f"bool({seq}.lstrip({chars!r}))"
+            elif end_bool is False and kind_p == "in" and 1 <= len(chars) <= 4:
+                fast_expr = " or ".join(f"({c!r} in {seq})" for c in chars)
+        elif end_bool is True and kind_p == "in" and len(iff.body) == 1 and isinstance(iff.body[0], (ast.Pass, ast.Continue)) \
+                and len(iff.orelse) == 1 and _is_ret_bool(iff.orelse[0], False):
+            fast_expr = f"not {seq}.lstrip({chars!r})"
+        if fast_expr is None:
+            continue
+        fast_stmt = ast.parse(f"return {fast_expr}").body[0]
+        guarded = ast.fix_missing_locations(ast.If(
+            test=ast.parse(f"isinstance({seq}, str)", mode="eval").body,
+            body=[fast_stmt],
+            orelse=copy.deepcopy(stmts),
+        ))
+        new_body = doc_stmts + [guarded]
+        changes.append(("fn_body", fn.name, (fn.name, new_body), Change(
+            f"Character-set loop → C `{fast_expr}` (`str` fast path)",
+            "Replaces character-by-character Python membership checks with CPython's C-level string scanning.",
+            fn.name, _stmts_src(stmts), _stmts_src([guarded]), kind="constant")))
+    return changes
+
+
+def t_linear_scan(tree):
+    """Rewrite manual linear max/min scans, element-equality counts, and first-index search loops into C builtins/methods."""
+    changes = []
+    for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        fn = scope if isinstance(scope, ast.FunctionDef) else None
+        alias = len_aliases(scope)
+        for node in ast.walk(scope):
+            for _, stmts in iter_stmt_lists(node):
+                if _enclosing_function(node) is not fn and node is not scope:
+                    continue
+                for k in range(len(stmts) - 1):
+                    s0, s1 = stmts[k], stmts[k + 1]
+                    if _enclosing_function(s0) is not fn:
+                        continue
+                    if in_generated_fallback(s0):
+                        continue
+                    # ---- 1) Linear max / min: `best = seq[0]; for x in seq [or seq[1:]]: if x > best: best = x`
+                    if (isinstance(s0, ast.Assign) and len(s0.targets) == 1 and isinstance(s0.targets[0], ast.Name)
+                            and isinstance(s0.value, ast.Subscript) and isinstance(s0.value.value, ast.Name)
+                            and is_const_int(s0.value.slice) and s0.value.slice.value == 0
+                            and isinstance(s1, ast.For) and isinstance(s1.target, ast.Name) and not s1.orelse
+                            and len(s1.body) == 1 and isinstance(s1.body[0], ast.If) and not s1.body[0].orelse
+                            and len(s1.body[0].body) == 1 and isinstance(s1.body[0].body[0], ast.Assign)):
+                        best = s0.targets[0].id
+                        seq = s0.value.value.id
+                        x = s1.target.id
+                        from_slice1 = False
+                        it_ok = False
+                        if is_name(s1.iter, seq):
+                            it_ok = True
+                        elif (isinstance(s1.iter, ast.Subscript) and is_name(s1.iter.value, seq)
+                              and isinstance(s1.iter.slice, ast.Slice) and is_const_int(s1.iter.slice.lower)
+                              and s1.iter.slice.lower.value == 1 and s1.iter.slice.upper is None and s1.iter.slice.step is None):
+                            it_ok = True
+                            from_slice1 = True
+                        upd = s1.body[0].body[0]
+                        t_cmp = s1.body[0].test
+                        if (it_ok and len({best, seq, x}) == 3 and not _names_used_after(scope, [s0, s1], {x})
+                                and len(upd.targets) == 1 and is_name(upd.targets[0], best) and is_name(upd.value, x)
+                                and isinstance(t_cmp, ast.Compare) and len(t_cmp.ops) == 1):
+                            op, L, R = t_cmp.ops[0], t_cmp.left, t_cmp.comparators[0]
+                            which = None
+                            if (is_name(L, x) and is_name(R, best) and isinstance(op, ast.Gt)) or (is_name(L, best) and is_name(R, x) and isinstance(op, ast.Lt)):
+                                which = "max"
+                            elif (is_name(L, x) and is_name(R, best) and isinstance(op, ast.Lt)) or (is_name(L, best) and is_name(R, x) and isinstance(op, ast.Gt)):
+                                which = "min"
+                            if which is not None:
+                                cmp_sym = ">" if which == "max" else "<"
+                                if from_slice1:
+                                    rhs_expr = f"{which}({seq}) if {seq} else {seq}[0]"
+                                else:
+                                    rhs_expr = f"({which}({seq}) if len({seq}) > 1 else ({seq}[0] if not ({seq}[0] {cmp_sym} {seq}[0]) else {seq}[0])) if {seq} else {seq}[0]"
+                                guarded = ast.fix_missing_locations(ast.If(
+                                    test=ast.parse(f"isinstance({seq}, (list, tuple, str))", mode="eval").body,
+                                    body=ast.parse(f"{best} = {rhs_expr}").body,
+                                    orelse=[copy.deepcopy(s0), copy.deepcopy(s1)],
+                                ))
+                                changes.append(("replace_pair", fn.name if fn else None, (stmts, k, guarded), Change(
+                                    f"Linear scan → `{which}({seq})`",
+                                    f"Built-in `{which}()` scans `{seq}` in C while preserving empty-sequence `IndexError` and tie-breaking semantics.",
+                                    fn.name if fn else "<module>", _stmts_src([s0, s1]), _stmts_src([guarded]), kind="constant")))
+                                continue
+                    # ---- 2) Linear equality count: `cnt = 0; for x in seq: if x == val: cnt += 1`
+                    if (isinstance(s0, ast.Assign) and len(s0.targets) == 1 and isinstance(s0.targets[0], ast.Name)
+                            and isinstance(s0.value, ast.Constant) and type(s0.value.value) is int and s0.value.value == 0
+                            and isinstance(s1, ast.For) and isinstance(s1.target, ast.Name) and isinstance(s1.iter, ast.Name)
+                            and not s1.orelse and len(s1.body) == 1 and isinstance(s1.body[0], ast.If) and not s1.body[0].orelse
+                            and len(s1.body[0].body) == 1 and _is_inc1(s1.body[0].body[0], s0.targets[0].id)):
+                        cnt = s0.targets[0].id
+                        x = s1.target.id
+                        seq = s1.iter.id
+                        t_cmp = s1.body[0].test
+                        if (len({cnt, x, seq}) == 3 and not _names_used_after(scope, [s0, s1], {x})
+                                and isinstance(t_cmp, ast.Compare) and len(t_cmp.ops) == 1 and isinstance(t_cmp.ops[0], ast.Eq)):
+                            L, R = t_cmp.left, t_cmp.comparators[0]
+                            val_node = R if is_name(L, x) else (L if is_name(R, x) else None)
+                            if val_node is not None and _pure(val_node) and not (node_names(val_node) & {x, cnt}):
+                                vsrc = ast.unparse(val_node)
+                                guard_src = (
+                                    f"(isinstance({seq}, str) and isinstance({vsrc}, str) and len({vsrc}) == 1) or "
+                                    f"(isinstance({seq}, (list, tuple)) and isinstance({vsrc}, (int, float, str, bytes, bool, type(None))) and ({vsrc} == {vsrc}))"
+                                )
+                                guarded = ast.fix_missing_locations(ast.If(
+                                    test=ast.parse(guard_src, mode="eval").body,
+                                    body=ast.parse(f"{cnt} = {seq}.count({vsrc})").body,
+                                    orelse=[copy.deepcopy(s0), copy.deepcopy(s1)],
+                                ))
+                                changes.append(("replace_pair", fn.name if fn else None, (stmts, k, guarded), Change(
+                                    f"Element-equality count loop → `{seq}.count(...)`",
+                                    f"`.count()` scans `{seq}` in C with zero intermediate list allocation (guarding NaN and multi-char string cases).",
+                                    fn.name if fn else "<module>", _stmts_src([s0, s1]), _stmts_src([guarded]), kind="constant")))
+                                continue
+                    # ---- 3) First-index linear search: `for i in range(len(seq)): if seq[i] == val: return i` + `return -1|None`
+                    if (isinstance(s0, ast.For) and not s0.orelse and len(s0.body) == 1
+                            and isinstance(s0.body[0], ast.If) and not s0.body[0].orelse and len(s0.body[0].body) == 1
+                            and isinstance(s0.body[0].body[0], ast.Return)
+                            and isinstance(s1, ast.Return) and s1.value is not None):
+                        def_ok = (
+                            (isinstance(s1.value, ast.Constant) and s1.value.value is None)
+                            or (isinstance(s1.value, ast.UnaryOp) and isinstance(s1.value.op, ast.USub) and is_const_int(s1.value.operand) and s1.value.operand.value == 1)
+                            or (is_const_int(s1.value) and s1.value.value == -1)
+                        )
+                        if not def_ok:
+                            continue
+                        def_is_neg1 = not (isinstance(s1.value, ast.Constant) and s1.value.value is None)
+                        seq = idx_var = elem_var = None
+                        if isinstance(s0.target, ast.Name) and isinstance(s0.iter, ast.Call) and is_name(s0.iter.func, "range") and len(s0.iter.args) == 1:
+                            seq = _len_target(s0.iter.args[0], alias)
+                            idx_var = s0.target.id
+                        elif (isinstance(s0.target, ast.Tuple) and len(s0.target.elts) == 2
+                              and all(isinstance(e, ast.Name) for e in s0.target.elts)
+                              and isinstance(s0.iter, ast.Call) and is_name(s0.iter.func, "enumerate")
+                              and len(s0.iter.args) == 1 and not s0.iter.keywords and isinstance(s0.iter.args[0], ast.Name)):
+                            idx_var, elem_var = s0.target.elts[0].id, s0.target.elts[1].id
+                            seq = s0.iter.args[0].id
+                        ret_in = s0.body[0].body[0]
+                        t_cmp = s0.body[0].test
+                        if seq and idx_var and is_name(ret_in.value, idx_var) and isinstance(t_cmp, ast.Compare) and len(t_cmp.ops) == 1 and isinstance(t_cmp.ops[0], ast.Eq):
+                            L, R = t_cmp.left, t_cmp.comparators[0]
+
+                            def _is_elem(e):
+                                if elem_var and is_name(e, elem_var):
+                                    return True
+                                return isinstance(e, ast.Subscript) and is_name(e.value, seq) and is_name(e.slice, idx_var)
+
+                            val_node = R if _is_elem(L) else (L if _is_elem(R) else None)
+                            forbid = {idx_var, seq} | ({elem_var} if elem_var else set())
+                            if val_node is not None and _pure(val_node) and not (node_names(val_node) & forbid):
+                                vsrc = ast.unparse(val_node)
+                                def_src = "-1" if def_is_neg1 else "None"
+                                used = _all_names(tree)
+                                vpos = _fresh("_idx", used)
+                                str_ret = f"return {seq}.find({vsrc})" if def_is_neg1 else f"{vpos} = {seq}.find({vsrc})\n    return {vpos} if {vpos} != -1 else None"
+                                fast_src = (
+                                    f"if isinstance({seq}, str):\n"
+                                    f"    {str_ret}\n"
+                                    f"try:\n"
+                                    f"    return {seq}.index({vsrc})\n"
+                                    f"except ValueError:\n"
+                                    f"    return {def_src}"
+                                )
+                                guard_src = (
+                                    f"(isinstance({seq}, str) and isinstance({vsrc}, str) and len({vsrc}) == 1) or "
+                                    f"(isinstance({seq}, (list, tuple)) and isinstance({vsrc}, (int, float, str, bytes, bool, type(None))) and ({vsrc} == {vsrc}))"
+                                )
+                                guarded = ast.fix_missing_locations(ast.If(
+                                    test=ast.parse(guard_src, mode="eval").body,
+                                    body=ast.parse(fast_src).body,
+                                    orelse=[copy.deepcopy(s0), copy.deepcopy(s1)],
+                                ))
+                                changes.append(("replace_pair", fn.name if fn else None, (stmts, k, guarded), Change(
+                                    f"Linear index search → `{seq}.find()` / `{seq}.index()`",
+                                    f"C-level `.find()` (on `str`) and `.index()` (on `list`/`tuple`) scan memory directly without per-element Python loop overhead.",
+                                    fn.name if fn else "<module>", _stmts_src([s0, s1]), _stmts_src([guarded]), kind="constant")))
+    return changes
+
+
 def _already_guarded_fn(fn_name):
     tree = _REWRITE_TREE.get("tree")
     if tree is None or not fn_name:
         return False
     fn = next((n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == fn_name), None)
-    return bool(fn is not None and fn.body and isinstance(fn.body[0], ast.If) and _is_guard_test(fn.body[0].test) and fn.body[0].orelse)
+    s0 = _first_exec_stmt(fn)
+    return bool(s0 is not None and isinstance(s0, ast.If) and _is_guard_test(s0.test) and s0.orelse)
 
 
 def _filter_generated(cands):
@@ -1554,6 +2284,7 @@ def apply_change(tree, kind, payload, analyzer):
 
 
 _CURRENT_FN_TYPES = {}
+_STDIN_CONTEXT = {"stdin": ""}
 PORTABLE_RULES = {"direct_join", "strjoin"}
 _LAST_GATE = {}
 
@@ -1576,11 +2307,14 @@ _FINDERS = {
     "reverse_build": lambda t, a: t_reverse_build(t),
     "sliding_window_loop": lambda t, a: t_sliding_window_loop(t),
     "sliding_window": lambda t, a: t_sliding_window(t),
+    "linear_scan": lambda t, a: t_linear_scan(t),
     "idioms": lambda t, a: t_idioms(t),
     "canon_reverse": lambda t, a: t_canon_reverse(t),
     "canon_revrange": lambda t, a: t_canon_revrange(t),
     "canon_diagonal": lambda t, a: t_canon_diagonal(t),
     "palindrome_general": lambda t, a: t_palindrome_general(t, _CURRENT_FN_TYPES),
+    "bracket_balance": lambda t, a: t_bracket_balance(t),
+    "char_check": lambda t, a: t_char_validation(t),
     "manual_seq_eq": lambda t, a: t_manual_seq_eq(t),
     "dead_len": lambda t, a: t_dead_len_check(t),
     "hoist": lambda t, a: t_hoist(t),
@@ -1593,13 +2327,14 @@ _FINDERS = {
 _CONSTANT_FACTOR_MULTI_PASS = {
     "nested_eq", "direct_join", "dead_len", "manual_seq_eq", "algo", "prefix_sum",
     "canon_reverse", "canon_revrange", "canon_diagonal", "palindrome_general", "cleanup",
-    "idioms", "dead_branch", "dead_code", "subarray_sum_k", "sliding_window", "strjoin", "pairs", "membership",
+    "idioms", "linear_scan", "bracket_balance", "char_check",
+    "dead_branch", "dead_code", "subarray_sum_k", "sliding_window", "strjoin", "pairs", "membership",
 }
 
 # Phased pipeline (do NOT interleave; complete one phase before the next):
 #   1. algorithmic — asymptotic wins (Kadane/LIS/hashmap/prefix-sum/Counter/memoize/sort/queues)
 #   2. canonicalization — normalize code into forms Phase 3 can recognize
-#   3. idiom — recognize palindrome / seq-eq / dead length / hoisting
+#   3. idiom — recognize palindrome / seq-eq / dead length / hoisting / bracket & char C pushdowns
 #   4. dead-code — reachability elimination + unused variables
 #   5. cleanup — booleans, temps, single-expression collapse
 PHASES = [
@@ -1612,9 +2347,9 @@ PHASES = [
 PHASE_ORDER = {
     "algorithmic": ["algo", "count_diff", "reverse_build", "pairs", "memo", "prime", "sort", "membership",
                     "shadow_set", "counter", "nested_eq", "deque", "closed_form", "direct_join", "strjoin",
-                    "sliding_window_loop", "sliding_window", "prefix_sum", "hoist", "idioms"],
+                    "sliding_window_loop", "sliding_window", "prefix_sum", "hoist", "linear_scan", "idioms"],
     "canonicalization": ["canon_reverse", "canon_revrange", "canon_diagonal"],
-    "idiom": ["manual_seq_eq", "palindrome_general", "dead_len"],
+    "idiom": ["manual_seq_eq", "palindrome_general", "bracket_balance", "char_check", "dead_len"],
     "dead_code": ["dead_branch", "dead_code"],
     "cleanup": ["cleanup", "fast_io"],
 }
@@ -1690,15 +2425,28 @@ WHOLE_FUNCTION_KINDS = {"fn_body", "decorate", "memo_guard"}
 def gate_candidate(tname, fn_name, tree, analyzer, fn_types, change):
     """The single decision point for skip-vs-attempt. Returns a reason string, or None to proceed.
     Used by the main loop and, identically, by the convergence check."""
+    if change.kind == "advice":
+        return None
+    has_stdin = bool((_STDIN_CONTEXT.get("stdin") or "").strip())
     targets = [fn_name] if fn_name else [n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and change.before in ast.unparse(n)]
     for tgt in (targets or [None]):
         node = analyzer.functions.get(tgt) if tgt else tree
         if node is None:
             continue
-        nd = static_nondeterminism(node)
+        # For 0-arg driver functions (`def solve(): ...`) with explicit stdin provided, allow pure inner-region rewrites
+        # while still gating whole-function / impure-region rewrites.
+        check_scope = node
+        if has_stdin and tname != "memo" and isinstance(node, ast.FunctionDef) and len(node.args.args) == 0 and change.before:
+            try:
+                reg_scope = ast.parse(change.before)
+                if static_nondeterminism(reg_scope) is None and purity_problem(reg_scope, memo=False) is None:
+                    check_scope = reg_scope
+            except SyntaxError:
+                pass
+        nd = static_nondeterminism(check_scope)
         if nd:
             return f"non-deterministic ({nd})"
-        pp = purity_problem(node, memo=(tname == "memo"), tags=fn_types.get(tgt) if tgt else None)
+        pp = purity_problem(check_scope, memo=(tname == "memo"), tags=fn_types.get(tgt) if tgt else None)
         if pp:
             return pp
     tags_here = fn_types.get(fn_name) if fn_name else None
@@ -1710,9 +2458,15 @@ def gate_candidate(tname, fn_name, tree, analyzer, fn_types, change):
                 region = ast.parse(change.before) if change.before else None
             except SyntaxError:
                 region = None
+            call_has_float = bool(fn_name and any(
+                isinstance(x, ast.Constant) and isinstance(x.value, float)
+                for call in _collect_calls(tree).get(fn_name, [])
+                for x in ast.walk(call)
+            ))
             accumulates_float = bool(
                 (region and any(isinstance(x, ast.Constant) and isinstance(x.value, float) for x in ast.walk(region)))
-                or any(v == "float" for v in ftags.values()))
+                or any(v == "float" for v in ftags.values())
+                or call_has_float)
             if accumulates_float:
                 return "may accumulate floats (sum()/closed forms change rounding)"
     if tname == "closed_form" and any(x in change.before for x in ("random", "time.", "input(", "open(")):

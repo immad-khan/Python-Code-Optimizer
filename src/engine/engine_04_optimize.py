@@ -1,9 +1,53 @@
-def optimize(source, fn_types, program_stdout, program_fast, hints=None):
+def _verify_stdin_program(orig_src, cand_src, stdin, orig_stdout):
+    """Verify a candidate rewrite on the supplied `stdin` plus synthesized perturbations when `stdin` follows numeric CP format."""
+    r0 = run_program(cand_src, stdin=stdin, repeats=1)
+    if not r0.ok or r0.stdout != orig_stdout:
+        return False, 1, 0, ("program output differs" if r0.ok else (r0.error or "runtime error"))
+    valid, exc = 1, 0
+    lines = [ln.strip() for ln in (stdin or "").strip().splitlines() if ln.strip()]
+    variants = []
+    if len(lines) == 2:
+        try:
+            n0 = int(lines[0])
+            xs = [int(t) for t in lines[1].split()]
+            if len(xs) == n0:
+                for arr in ([0], [0, 0], [1, -1, 1, -1], [2, 2, 2], [-5, 0, 5, -5, 5],
+                            [1, 2, 3, 4, 5], [5, 4, 3, 2, 1], [0, 1, -1, 2, -2, 0, 3, -3]):
+                    variants.append(f"{len(arr)}\n{' '.join(str(v) for v in arr)}\n")
+        except ValueError:
+            pass
+    elif len(lines) == 1:
+        try:
+            v0 = int(lines[0])
+            for k in (0, 1, 2, 5, 10, max(0, v0 + 1)):
+                variants.append(f"{k}\n")
+        except ValueError:
+            pass
+    for st_in in variants:
+        ra = run_program(orig_src, stdin=st_in, repeats=1)
+        rb = run_program(cand_src, stdin=st_in, repeats=1)
+        if ra.ok != rb.ok:
+            return False, valid + exc + 1, exc, f"stdin perturbation mismatch on {st_in.strip()!r}"
+        if not ra.ok:
+            ea = (ra.error or "").split(":")[0]
+            eb = (rb.error or "").split(":")[0]
+            if ea != eb:
+                return False, valid + exc + 1, exc, f"exception mismatch ({ea} vs {eb})"
+            exc += 1
+        else:
+            if ra.stdout != rb.stdout:
+                return False, valid + exc + 1, exc, f"stdout differs on {st_in.strip()!r}"
+            valid += 1
+    return True, valid, exc, f"program output identical across {valid} stdin run(s)"
+
+
+def optimize(source, fn_types, program_stdout, program_fast, hints=None, stdin=""):
     """Return (optimized_source, [Change], notes).
     A rewrite is kept only if (1) it compiles, (2) it is behaviour-identical on the verification inputs and
     (3) an interleaved A/B timing does not show it to be measurably slower."""
     global _CURRENT_FN_TYPES
     _CURRENT_FN_TYPES = fn_types
+    _STDIN_CONTEXT["stdin"] = stdin or ""
     _ph = _Phases()
     # Pre-scan: record why whole-class rules cannot apply, even when no candidate is produced.
     prescan = []
@@ -12,7 +56,7 @@ def optimize(source, fn_types, program_stdout, program_fast, hints=None):
         _pan = StaticAnalyzer(_ptree)
         for _fn in [n for n in ast.walk(_ptree) if isinstance(n, ast.FunctionDef)]:
             _nd = static_nondeterminism(_fn)
-            if _nd:
+            if _nd and not (bool((stdin or "").strip()) and len(_fn.args.args) == 0 and _nd == "input()"):
                 prescan.append({"function": _fn.name, "rule": "all rules", "reason": f"non-deterministic ({_nd})"})
             if _pan.recursion_info(_fn):
                 _pp = purity_problem(_fn, memo=True, tags=fn_types.get(_fn.name))
@@ -79,6 +123,7 @@ def optimize(source, fn_types, program_stdout, program_fast, hints=None):
                             change.status = "suggested"
                             change.message = ("Advice only — never applied automatically: it changes semantics "
                                               "(trailing newline is kept, EOF returns '' instead of raising EOFError) and cannot be verified without stdin.")
+                            applied_keys.add((tname, fn_name, change.before))
                             changes_out.append(change)
                             continue
                         orig_cap = _fn_int_cap(analyzer, fn_name) if fn_name else None
@@ -103,20 +148,21 @@ def optimize(source, fn_types, program_stdout, program_fast, hints=None):
                             res_inconclusive = bool(res.get("inconclusive"))
                             ok, msg = res["ok"], res["msg"]
                             ver = {"method": "differential testing", "inputs": res["run"], "valid": res["valid"], "exception_parity": res["exc"], "capped": res.get("capped", False), "budget_hit": res.get("budget_hit", False)}
-                            if ok and res["valid"] == 0:
+                            if (res["valid"] == 0 and (ok or (res_inconclusive and fn_types[fn_name] == [] and (stdin or "").strip()))):
                                 if program_fast and program_stdout.strip():
-                                    r = run_program(new_src, repeats=1)
-                                    ok = r.ok and r.stdout == program_stdout
-                                    ver = {"method": "program output (no valid generated inputs)", "inputs": 1, "valid": 1 if ok else 0, "exception_parity": 0}
-                                    msg = "program output identical" if ok else "program output differs"
-                                else:
+                                    ok_s, v_s, exc_s, msg_s = _verify_stdin_program(current, new_src, stdin, program_stdout)
+                                    ok = ok_s
+                                    res_inconclusive = False
+                                    ver = {"method": "program output (stdin verification)", "inputs": v_s + exc_s, "valid": v_s, "exception_parity": exc_s}
+                                    msg = msg_s
+                                elif ok:
                                     ok = False
                                     msg = "no valid inputs could be generated for this signature, so equivalence cannot be checked — not applied"
                         elif program_fast and program_stdout.strip():
-                            r = run_program(new_src, repeats=1)
-                            ok = r.ok and r.stdout == program_stdout
-                            ver = {"method": "program output", "inputs": 1, "valid": 1 if ok else 0, "exception_parity": 0}
-                            msg = "program output identical" if ok else ("program output differs" if r.ok else r.error)
+                            ok_s, v_s, exc_s, msg_s = _verify_stdin_program(current, new_src, stdin, program_stdout)
+                            ok = ok_s
+                            ver = {"method": "program output", "inputs": v_s + exc_s, "valid": v_s, "exception_parity": exc_s}
+                            msg = msg_s
                         else:
                             ok = False
                             msg = "top-level rewrite cannot be verified (program is slow or prints nothing) — not applied"
@@ -186,9 +232,12 @@ def optimize(source, fn_types, program_stdout, program_fast, hints=None):
         finder = _FINDERS[tname]
         for attempt in range(8):
             tree = set_parents(ast.parse(current))
+            an_clean = StaticAnalyzer(tree)
             done = False
-            for kind, fn_name, payload, change in _run_finder(tname, tree, StaticAnalyzer(tree)):
+            for kind, fn_name, payload, change in _run_finder(tname, tree, an_clean):
                 if (change.title, change.before) in rejected_keys:
+                    continue
+                if gate_candidate(tname, fn_name, tree, an_clean, fn_types, change) is not None:
                     continue
                 try:
                     apply_change(tree, kind, payload, None)
@@ -393,6 +442,10 @@ def consistency_check(static, static2, target, speed, fit_o, fit_p):
                 "message": (f"worst case stays {f2.get('time')} because a fallback branch is live ({c0.get('when')}); "
                             f"otherwise {c0.get('otherwise')}. The measured {big:.1f}× is for inputs that take the fast path.")}
     if big and big > 5 and rp >= ro:
+        if ro == rp and ro <= 11:
+            return {"status": "agree",
+                    "message": (f"measured {big:.1f}× constant-factor speedup within {static2.get('overall')} "
+                                "(Python loop pushed down to C-level primitives)")}
         return {"status": "static_mismatch",
                 "message": (f"measured {big:.1f}× faster while the static class is unchanged ({static.get('overall')} → {static2.get('overall')}); "
                             "a fallback branch keeps the worst case, so the class is right and the speed-up is input-dependent")}
@@ -453,13 +506,13 @@ def _run_json(r, times=None):
             "median_ms": _median(ts) * 1000 if ts else None}
 
 
-def paired_program_times(src_a, src_b, rounds=4, budget=1.5):
+def paired_program_times(src_a, src_b, rounds=4, budget=1.5, stdin=""):
     ta, tb = [], []
     start = time.perf_counter()
     for i in range(rounds):
         order = (("a", src_a), ("b", src_b)) if i % 2 == 0 else (("b", src_b), ("a", src_a))
         for tag, s in order:
-            res = run_program(s, repeats=1)
+            res = run_program(s, repeats=1, stdin=stdin)
             if not res.ok or not res.times:
                 return None
             (ta if tag == "a" else tb).append(res.times[0])

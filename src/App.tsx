@@ -246,6 +246,39 @@ print(is_pal_case_insensitive("A man, a plan, a canal: Panama"))
 `,
   },
   {
+    name: "Bracket balance (O(n) loop → C string scan)",
+    code: `def correct_bracketing(brackets: str) -> bool:
+    """Return True if every opening bracket has a corresponding closing bracket.
+
+    brackets is a string of "<" and ">".
+
+    >>> correct_bracketing("<")
+    False
+    >>> correct_bracketing("<>")
+    True
+    >>> correct_bracketing("<<><>>")
+    True
+    >>> correct_bracketing("><<>")
+    False
+    """
+    balance = 0
+
+    for ch in brackets:
+        if ch == "<":
+            balance += 1
+        elif ch == ">":
+            balance -= 1
+            if balance < 0:
+                return False
+        else:
+            return False
+
+    return balance == 0
+
+print(correct_bracketing("<<><>>"), correct_bracketing("><<>"))
+`,
+  },
+  {
     name: "Already tight (expect: no change, 1.00×)",
     code: `def solve_prefix(arr, mod=1000000007):
     total = 0
