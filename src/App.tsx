@@ -1,8 +1,17 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { CodeEditor } from "./components/CodeEditor";
 import { ProgressLog } from "./components/ProgressLog";
 import { Results, ResultsBoundary } from "./components/Results";
+import type { AIConfig } from "./engine/types";
 import { useOptimizer } from "./engine/useOptimizer";
+
+const AI_PRESETS: Record<AIConfig["provider"], { label: string; baseUrl: string; defaultModel: string; needsKey: boolean }> = {
+  ollama: { label: "Local Ollama (no key)", baseUrl: "http://localhost:11434/v1", defaultModel: "qwen2.5-coder:7b", needsKey: false },
+  openrouter: { label: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1", defaultModel: "qwen/qwen-2.5-coder-32b-instruct", needsKey: true },
+  groq: { label: "Groq", baseUrl: "https://api.groq.com/openai/v1", defaultModel: "llama-3.3-70b-versatile", needsKey: true },
+  openai: { label: "OpenAI", baseUrl: "https://api.openai.com/v1", defaultModel: "gpt-4o-mini", needsKey: true },
+  custom: { label: "Custom OpenAI-Compatible", baseUrl: "http://localhost:8000/v1", defaultModel: "default", needsKey: false },
+};
 
 const EXAMPLES: { name: string; code: string }[] = [
   {
@@ -279,6 +288,47 @@ print(correct_bracketing("<<><>>"), correct_bracketing("><<>"))
 `,
   },
   {
+    name: "Sliding window maximum (O(n·k) → O(n) monotonic deque)",
+    code: `def max_sliding_window(nums, k):
+    out = []
+    for i in range(len(nums) - k + 1):
+        out.append(max(nums[i:i + k]))
+    return out
+
+print(max_sliding_window([1, 3, -1, -3, 5, 3, 6, 7], 3))
+`,
+  },
+  {
+    name: "Two-sum via helper function (AST inlining → O(n) hash map)",
+    code: `def is_target_pair(x, y, target):
+    return x + y == target
+
+def two_sum_modular(nums, target):
+    for i in range(len(nums)):
+        for j in range(i + 1, len(nums)):
+            if is_target_pair(nums[i], nums[j], target):
+                return [i, j]
+    return None
+
+print(two_sum_modular([2, 7, 11, 15, 1, 8], 9))
+`,
+  },
+  {
+    name: "Chained filter + map loops (idiom lift → single-pass loop fusion)",
+    code: `def filter_and_transform(nums):
+    positives = []
+    for x in nums:
+        if x > 0:
+            positives.append(x)
+    scaled = []
+    for y in positives:
+        scaled.append(y * 3 + 1)
+    return scaled
+
+print(filter_and_transform([-4, 2, 0, 5, -1, 8]))
+`,
+  },
+  {
     name: "Already tight (expect: no change, 1.00×)",
     code: `def solve_prefix(arr, mod=1000000007):
     total = 0
@@ -295,6 +345,32 @@ export default function App() {
   const [code, setCode] = useState("");
   const [hints, setHints] = useState("");
   const [stdin, setStdin] = useState("");
+  const [aiConfig, setAiConfig] = useState<AIConfig>(() => {
+    try {
+      const saved = sessionStorage.getItem("pyoptimize_ai_cfg");
+      if (saved) return JSON.parse(saved) as AIConfig;
+    } catch {
+      /* ignore */
+    }
+    return {
+      enabled: false,
+      provider: "ollama",
+      baseUrl: AI_PRESETS.ollama.baseUrl,
+      model: AI_PRESETS.ollama.defaultModel,
+      apiKey: "",
+      mode: "smart",
+      maxRounds: 2,
+    };
+  });
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem("pyoptimize_ai_cfg", JSON.stringify(aiConfig));
+    } catch {
+      /* ignore */
+    }
+  }, [aiConfig]);
+
   const { status, statusMessage, log, result, error, elapsed, analyze, cancel } = useOptimizer();
   const running = status === "running";
   const canRun = status === "ready" && code.trim().length > 0;
@@ -355,7 +431,7 @@ export default function App() {
           <CodeEditor
             value={code}
             onChange={setCode}
-            onRun={() => canRun && analyze(code, hints, stdin)}
+            onRun={() => canRun && analyze(code, hints, stdin, aiConfig)}
             placeholder={"# Paste any Python code here.\n# Define functions and (optionally) call them at the top level.\n# Press Ctrl/⌘ + Enter to analyze."}
             minHeight={380}
           />
@@ -381,6 +457,110 @@ export default function App() {
               />
             </label>
           </div>
+          <div className="rounded-xl border border-slate-800 bg-[#0b1120]/90 p-3 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <label className="flex cursor-pointer items-center gap-2 font-medium text-slate-200">
+                <input
+                  type="checkbox"
+                  checked={aiConfig.enabled}
+                  onChange={(e) => setAiConfig((prev) => ({ ...prev, enabled: e.target.checked }))}
+                  className="h-3.5 w-3.5 accent-fuchsia-500"
+                />
+                <span>Neuro-Symbolic AI Synthesis (CEGIS)</span>
+                <span className="rounded bg-fuchsia-500/15 px-1.5 py-0.5 font-mono text-[10px] text-fuchsia-300">optional</span>
+              </label>
+              <span className="text-[11px] text-slate-500">
+                {aiConfig.enabled ? `${aiConfig.model} · ≤${aiConfig.maxRounds} rounds` : "Off — 100% deterministic AST rules"}
+              </span>
+            </div>
+            {aiConfig.enabled && (
+              <div className="mt-3 space-y-2 border-t border-slate-800/80 pt-2.5 text-[11px] text-slate-400">
+                <p className="text-slate-400">
+                  Deterministic compiler passes run first. Remaining bottlenecks are sent to your chosen OpenAI-compatible model; every AI candidate is
+                  AST-sandboxed, tested on 120+ domain-aware inputs (with counterexample repair), and accepted <b>only</b> if ≥ 1.15× faster.
+                </p>
+                <div className="grid gap-2 sm:grid-cols-3">
+                  <label className="block">
+                    Provider preset
+                    <select
+                      value={aiConfig.provider}
+                      onChange={(e) => {
+                        const p = e.target.value as AIConfig["provider"];
+                        const preset = AI_PRESETS[p];
+                        setAiConfig((prev) => ({
+                          ...prev,
+                          provider: p,
+                          baseUrl: preset.baseUrl,
+                          model: preset.defaultModel,
+                        }));
+                      }}
+                      className="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200 outline-none"
+                    >
+                      {(Object.keys(AI_PRESETS) as AIConfig["provider"][]).map((k) => (
+                        <option key={k} value={k}>
+                          {AI_PRESETS[k].label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="block">
+                    Model
+                    <input
+                      type="text"
+                      value={aiConfig.model}
+                      onChange={(e) => setAiConfig((prev) => ({ ...prev, model: e.target.value }))}
+                      placeholder="qwen2.5-coder:7b"
+                      className="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-slate-200 outline-none"
+                    />
+                  </label>
+                  <label className="block">
+                    Trigger &amp; repair rounds
+                    <div className="mt-1 flex gap-1">
+                      <select
+                        value={aiConfig.mode}
+                        onChange={(e) => setAiConfig((prev) => ({ ...prev, mode: e.target.value as AIConfig["mode"] }))}
+                        className="w-2/3 rounded border border-slate-700 bg-slate-900 px-1.5 py-1 text-slate-200 outline-none"
+                      >
+                        <option value="smart">Smart (bottlenecks)</option>
+                        <option value="always">Always (all pure fns)</option>
+                      </select>
+                      <select
+                        value={aiConfig.maxRounds}
+                        onChange={(e) => setAiConfig((prev) => ({ ...prev, maxRounds: Number(e.target.value) }))}
+                        className="w-1/3 rounded border border-slate-700 bg-slate-900 px-1.5 py-1 font-mono text-slate-200 outline-none"
+                      >
+                        <option value={1}>1 rnd</option>
+                        <option value={2}>2 rnd</option>
+                        <option value={3}>3 rnd</option>
+                      </select>
+                    </div>
+                  </label>
+                </div>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <label className="block">
+                    Base URL
+                    <input
+                      type="text"
+                      value={aiConfig.baseUrl}
+                      onChange={(e) => setAiConfig((prev) => ({ ...prev, baseUrl: e.target.value }))}
+                      placeholder="http://localhost:11434/v1"
+                      className="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-slate-200 outline-none"
+                    />
+                  </label>
+                  <label className="block">
+                    API Key <span className="text-slate-600">(session-only, empty for local Ollama)</span>
+                    <input
+                      type="password"
+                      value={aiConfig.apiKey}
+                      onChange={(e) => setAiConfig((prev) => ({ ...prev, apiKey: e.target.value }))}
+                      placeholder={AI_PRESETS[aiConfig.provider].needsKey ? "sk-..." : "Not required for local Ollama"}
+                      className="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-slate-200 outline-none"
+                    />
+                  </label>
+                </div>
+              </div>
+            )}
+          </div>
           {result?.stdin_hint && (
             <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-amber-200">
               ⚠ {result.stdin_hint}
@@ -393,11 +573,11 @@ export default function App() {
               </button>
             ) : (
               <button
-                onClick={() => analyze(code, hints, stdin)}
+                onClick={() => analyze(code, hints, stdin, aiConfig)}
                 disabled={!canRun}
                 className="rounded-lg bg-gradient-to-r from-emerald-400 to-sky-500 px-4 py-2 text-sm font-semibold text-slate-900 shadow-lg shadow-emerald-500/20 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                {status === "booting" ? "Loading Python runtime…" : "Analyze & Optimize"}
+                {status === "booting" ? "Loading Python runtime…" : aiConfig.enabled ? "Analyze, Optimize & Synthesize" : "Analyze & Optimize"}
               </button>
             )}
             <span className="text-[11px] text-slate-500">
@@ -429,6 +609,11 @@ export default function App() {
                 <b className="text-slate-300">Re-measure honestly</b> — if no rewrite survives, the output is byte-identical and the speed-up is reported as exactly
                 1.00×. Otherwise original and optimized are timed interleaved (A/B/B/A) at every size, an A/A control measures the harness’s own noise,
                 and speed-ups inside that noise floor are labelled “≈ 1×”.
+              </li>
+              <li>
+                <b className="text-slate-300">Neuro-Symbolic CEGIS (optional)</b> — when enabled, functions that remain unresolved after deterministic compiler
+                passes (helper inlining, constant propagation, loop fusion, algorithmic &amp; C-pushdown rules) are sent to an OpenAI-compatible or local Ollama
+                coder model. Every AI candidate is AST-sandboxed, differentially tested, repaired via exact failing counterexamples, and accepted only if ≥ 1.15× faster.
               </li>
             </ol>
           </details>

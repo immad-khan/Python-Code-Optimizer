@@ -535,3 +535,436 @@ def _program_failure_message(program, stdin):
     return msg
 
 
+# --------------------------------------------------------------------------
+# Neuro-Symbolic CEGIS (Counterexample-Guided Inductive Synthesis) Referee
+# --------------------------------------------------------------------------
+_SAFE_AI_STDLIB_MODULES = frozenset({
+    "collections", "heapq", "bisect", "itertools", "functools",
+    "math", "operator", "string", "array", "typing",
+})
+
+_FORBIDDEN_AI_CALLS = frozenset({
+    "eval", "exec", "compile", "__import__", "open", "input",
+    "globals", "locals", "vars", "dir", "getattr", "setattr", "delattr",
+    "breakpoint", "exit", "quit", "help", "license", "credits",
+})
+
+
+def extract_python_candidates(raw_text):
+    """Extract up to 3 distinct Python code blocks from an LLM completion."""
+    if not raw_text or not isinstance(raw_text, str):
+        return []
+    import re as _re
+    blocks = _re.findall(r"```(?:python|py)?\s*\n(.*?)```", raw_text, flags=_re.DOTALL | _re.IGNORECASE)
+    cands = []
+    seen = set()
+    for blk in (blocks if blocks else [raw_text]):
+        code = blk.strip()
+        if not code or "def " not in code:
+            continue
+        if code not in seen:
+            seen.add(code)
+            cands.append(code)
+        if len(cands) >= 3:
+            break
+    return cands
+
+
+def validate_ai_candidate_ast(current_tree, fn_name, cand_code, allow_print=False, allow_input=False):
+    """Validate an untrusted AI candidate inside an AST security + purity sandbox.
+    Returns `(True, spliced_module_src, summary_str)` or `(False, None, rejection_reason)`."""
+    try:
+        cand_tree = ast.parse(cand_code)
+    except SyntaxError as e:
+        return False, None, f"SyntaxError in AI candidate: {e.msg} (line {e.lineno})"
+
+    orig_fn = next((n for n in current_tree.body if isinstance(n, ast.FunctionDef) and n.name == fn_name), None)
+    if orig_fn is None:
+        return False, None, f"target function `{fn_name}` not found in module"
+
+    safe_imports = []
+    fn_defs = {}
+    for stmt in cand_tree.body:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                root_mod = alias.name.split(".")[0]
+                if root_mod not in _SAFE_AI_STDLIB_MODULES:
+                    return False, None, f"sandbox blocked import `{alias.name}` (only deterministic stdlib modules allowed)"
+            safe_imports.append(copy.deepcopy(stmt))
+        elif isinstance(stmt, ast.ImportFrom):
+            if stmt.level and stmt.level > 0:
+                return False, None, "sandbox blocked relative import"
+            root_mod = (stmt.module or "").split(".")[0]
+            if root_mod not in _SAFE_AI_STDLIB_MODULES:
+                return False, None, f"sandbox blocked `from {stmt.module} import ...`"
+            if any(alias.name == "*" for alias in stmt.names):
+                return False, None, "sandbox blocked wildcard `import *`"
+            safe_imports.append(copy.deepcopy(stmt))
+        elif isinstance(stmt, ast.FunctionDef):
+            fn_defs[stmt.name] = stmt
+        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+            continue
+        else:
+            return False, None, f"sandbox blocked top-level `{type(stmt).__name__}` outside function definition"
+
+    if fn_name not in fn_defs:
+        return False, None, f"candidate did not define `def {fn_name}(...)`"
+
+    cand_fn = copy.deepcopy(fn_defs[fn_name])
+    helper_fns = [copy.deepcopy(fn_node) for nm, fn_node in fn_defs.items() if nm != fn_name]
+
+    # Signature compatibility check (parameter names, counts, vararg/kwarg, defaults)
+    orig_params = [a.arg for a in orig_fn.args.args]
+    cand_params = [a.arg for a in cand_fn.args.args]
+    if orig_params != cand_params:
+        return False, None, f"parameter signature mismatch: expected `({', '.join(orig_params)})`, got `({', '.join(cand_params)})`"
+    if bool(orig_fn.args.vararg) != bool(cand_fn.args.vararg) or bool(orig_fn.args.kwarg) != bool(cand_fn.args.kwarg):
+        return False, None, "vararg/kwarg signature mismatch"
+    if [a.arg for a in orig_fn.args.kwonlyargs] != [a.arg for a in cand_fn.args.kwonlyargs]:
+        return False, None, "keyword-only argument mismatch"
+    if len(orig_fn.args.defaults) != len(cand_fn.args.defaults):
+        return False, None, "default argument count mismatch"
+
+    # Security + determinism walk over all candidate AST nodes (target + helpers + imports)
+    check_nodes = [cand_fn] + helper_fns
+    for root in check_nodes:
+        for sub in ast.walk(root):
+            if isinstance(sub, (ast.Import, ast.ImportFrom)):
+                if isinstance(sub, ast.Import):
+                    for al in sub.names:
+                        if al.name.split(".")[0] not in _SAFE_AI_STDLIB_MODULES:
+                            return False, None, f"sandbox blocked inner import `{al.name}`"
+                else:
+                    if (sub.level and sub.level > 0) or (sub.module or "").split(".")[0] not in _SAFE_AI_STDLIB_MODULES or any(a.name == "*" for a in sub.names):
+                        return False, None, f"sandbox blocked inner `from {sub.module} import ...`"
+            if isinstance(sub, ast.Global):
+                return False, None, "sandbox blocked `global` statement"
+            if isinstance(sub, ast.Attribute) and sub.attr.startswith("__"):
+                return False, None, f"sandbox blocked dunder attribute access `.{sub.attr}`"
+            if isinstance(sub, ast.Name) and sub.id.startswith("__") and sub.id.endswith("__"):
+                return False, None, f"sandbox blocked dunder identifier `{sub.id}`"
+            if isinstance(sub, ast.Call):
+                if isinstance(sub.func, ast.Name):
+                    cid = sub.func.id
+                    if cid == "input" and allow_input:
+                        pass
+                    elif cid == "print" and allow_print:
+                        pass
+                    elif cid in _FORBIDDEN_AI_CALLS or (cid == "print" and not allow_print):
+                        return False, None, f"sandbox blocked call to `{cid}()`"
+                elif isinstance(sub.func, ast.Attribute):
+                    if sub.func.attr in ("system", "popen", "spawn", "execv", "fork", "urlopen"):
+                        return False, None, f"sandbox blocked method `.{sub.func.attr}()`"
+        nd = static_nondeterminism(root)
+        if nd and not (nd == "input()" and allow_input):
+            return False, None, f"candidate uses non-deterministic `{nd}`"
+
+    # Auto-nest any extra helper FunctionDefs inside `cand_fn` so module namespace is never polluted
+    doc_node, body_stmts = _fn_doc_and_stmts(orig_fn)
+    cand_doc, cand_stmts = _fn_doc_and_stmts(cand_fn)
+    final_doc = [cand_doc] if cand_doc is not None else ([copy.deepcopy(doc_node)] if doc_node is not None else [])
+    cand_fn.body = final_doc + helper_fns + cand_stmts
+
+    # Check purity (disallow mutating list/dict/set parameters unless original also mutates them)
+    orig_mut_prob = purity_problem(orig_fn, memo=False)
+    cand_mut_prob = purity_problem(cand_fn, memo=False)
+    if cand_mut_prob and not orig_mut_prob and not (allow_print and cand_mut_prob == "calls print()"):
+        return False, None, f"purity check failed: {cand_mut_prob}"
+    orig_param_mut = mutated_names(orig_fn) & set(orig_params)
+    cand_param_mut = (mutated_names(cand_fn) & set(cand_params)) - set(names_written(cand_fn) - mutated_names(cand_fn))
+    # Any in-place container mutation on a parameter that isn't first rebound locally
+    extra_param_mut = (mutated_names(cand_fn) & set(cand_params)) - orig_param_mut
+    if extra_param_mut and not any(
+        isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name) and st.targets[0].id in extra_param_mut
+        for st in cand_stmts[:3]
+    ):
+        bad_p = sorted(extra_param_mut)[0]
+        return False, None, f"purity check failed: candidate mutates input parameter `{bad_p}` in place"
+
+    # Splice `safe_imports` + `cand_fn` into a copy of `current_tree`
+    mod_copy = copy.deepcopy(current_tree)
+    existing_unparsed = {ast.unparse(s).strip() for s in mod_copy.body if isinstance(s, (ast.Import, ast.ImportFrom))}
+    insert_pos = 0
+    if mod_copy.body and isinstance(mod_copy.body[0], ast.Expr) and isinstance(mod_copy.body[0].value, ast.Constant) and isinstance(mod_copy.body[0].value.value, str):
+        insert_pos = 1
+    new_imps = []
+    for imp in safe_imports:
+        u = ast.unparse(imp).strip()
+        if u not in existing_unparsed:
+            existing_unparsed.add(u)
+            new_imps.append(imp)
+    for idx, stmt in enumerate(mod_copy.body):
+        if isinstance(stmt, ast.FunctionDef) and stmt.name == fn_name:
+            mod_copy.body[idx] = cand_fn
+            break
+    if new_imps:
+        mod_copy.body[insert_pos:insert_pos] = new_imps
+    ast.fix_missing_locations(mod_copy)
+    try:
+        spliced_src = dump_src(mod_copy)
+        compile(spliced_src, "<ai_cand>", "exec")
+    except Exception as e:
+        return False, None, f"failed to compile spliced candidate: {type(e).__name__}: {e}"
+    return True, spliced_src, ast.unparse(cand_fn)
+
+
+def build_cegis_messages(task, history=None):
+    """Build OpenAI-compatible chat `messages` for Round 1 (propose) or Round 2+ (counterexample repair)."""
+    history = history or []
+    fn_name = task["fn_name"]
+    fn_src = task["fn_src"]
+    mod_ctx = task.get("module_context") or ""
+    static_time = task.get("static_time") or "unknown"
+    empirical_fit = task.get("empirical_fit") or "n/a"
+    param_types = task.get("param_types") or []
+    applied_det = task.get("applied_deterministic") or []
+
+    sys_prompt = (
+        "You are an algorithmic Python 3.12 superoptimizer inside a formal CEGIS "
+        "(Counterexample-Guided Inductive Synthesis) verification loop.\n"
+        "Every candidate you propose is executed inside an AST security sandbox, differentially tested "
+        "against the original function across 150+ domain-aware inputs (including boundary cases, negatives, "
+        "duplicates, empty inputs, and exception parity), and timed in interleaved A/B benchmarks.\n\n"
+        "STRICT RULES:\n"
+        f"1. Define `def {fn_name}(...)` with the EXACT same parameter names and defaults as the input.\n"
+        "2. Preserve 100% identical return values, return types (`int` vs `float` vs `bool`), and exception types on ALL inputs.\n"
+        "3. NEVER mutate input list/dict/set arguments in place.\n"
+        "4. Allowed imports ONLY: `collections`, `heapq`, `bisect`, `itertools`, `functools`, `math`, `operator`, `string`.\n"
+        "5. Forbidden: `eval`, `exec`, `open`, `print` (unless original prints), `global`, dunder attributes (`__...`), third-party packages (`numpy`, etc.).\n"
+        "6. Any helper function MUST be nested inside `def " + fn_name + "(...)`.\n"
+        "7. Propose up to 2 distinct candidates in separate ```python ... ``` code blocks:\n"
+        "   - Candidate 1: Best asymptotic time complexity (e.g., hash map, prefix sum, monotonic deque/stack, two pointers, binary search, DP).\n"
+        "   - Candidate 2 (optional): Tightest CPython 3.12 constant-factor implementation (pushing loops into C-level builtins/methods, local bindings, avoiding generator overhead)."
+    )
+
+    ctx_block = f"# Read-only module context (available in scope):\n{mod_ctx}\n\n" if mod_ctx.strip() else ""
+    det_note = f"\nDeterministic compiler passes already applied: {', '.join(applied_det)}." if applied_det else ""
+    user_r1 = (
+        f"Optimize `{fn_name}` in Python 3.12.\n"
+        f"- Inferred parameter types: `{', '.join(param_types) if param_types else 'unknown'}`\n"
+        f"- Current static complexity: `{static_time}` (empirical growth fit: `{empirical_fit}`){det_note}\n\n"
+        f"{ctx_block}"
+        f"```python\n{fn_src.strip()}\n```\n\n"
+        "Return 1 or 2 ```python``` blocks containing only optional safe stdlib imports and `def " + fn_name + "(...)`."
+    )
+    messages = [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": user_r1},
+    ]
+    for h in history:
+        if h.get("assistant_code"):
+            messages.append({"role": "assistant", "content": f"```python\n{h['assistant_code'].strip()}\n```"})
+        fb_lines = [
+            f"REFEREE VERDICT (Round {h.get('round', 1)}): REJECTED.",
+            f"Failure reason: {h.get('reason', 'failed verification')}",
+        ]
+        cex = h.get("counterexample")
+        if isinstance(cex, dict):
+            fb_lines.append(f"- Failing input args: `{cex.get('args')}`")
+            fb_lines.append(f"- Original expected:  `{cex.get('expected')}`")
+            fb_lines.append(f"- Candidate produced: `{cex.get('actual')}`")
+        fb_lines.append(
+            f"Synthesize a corrected and genuinely faster (>= 1.15x speedup) `def {fn_name}(...)` in a ```python``` block "
+            "that fixes this exact failure without regressing on other inputs."
+        )
+        messages.append({"role": "user", "content": "\n".join(fb_lines)})
+    return messages
+
+
+def verify_ai_round(current_source, fn_name, raw_llm_text, fn_types=None, stdin="", hints="",
+                    program_stdout="", program_fast=False, model_label="AI", round_num=1):
+    """Validate, differentially test, and A/B benchmark all code blocks from one CEGIS LLM response.
+    Accepts ONLY if a candidate passes AST sandbox + 120+ differential runs + >=1.15x A/B speedup."""
+    tree = set_parents(ast.parse(current_source))
+    analyzer = StaticAnalyzer(tree)
+    if fn_types is None:
+        calls = _collect_calls(tree)
+        fn_types = {n.name: infer_param_types(n, tree, calls) for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+    orig_fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == fn_name), None)
+    if orig_fn is None:
+        return {"accepted": False, "new_source": current_source, "changes": [], "candidates_tested": 0,
+                "feedback": {"round": round_num, "reason": f"function `{fn_name}` not found"}}
+
+    before_fn_src = ast.unparse(orig_fn)
+    orig_before_cx = str(analyzer.function_cost(fn_name))
+    allow_print = any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "print" for n in ast.walk(orig_fn))
+    allow_input = any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "input" for n in ast.walk(orig_fn))
+
+    cands = extract_python_candidates(raw_llm_text)
+    if not cands:
+        ch = Change(
+            f"AI CEGIS ({model_label}, round {round_num}): no valid Python candidate block",
+            "LLM response did not contain a parseable Python function definition.",
+            fn_name, before_fn_src, before_fn_src, kind="synthesis",
+        )
+        ch.rule = "ai_cegis"
+        ch.status = "rejected"
+        ch.message = "reverted — response contained no ```python``` function definition"
+        return {
+            "accepted": False,
+            "new_source": current_source,
+            "changes": [ch.to_json()],
+            "candidates_tested": 0,
+            "feedback": {"round": round_num, "reason": "No `def " + fn_name + "(...)` code block found in response."},
+        }
+
+    orig_cap = _fn_int_cap(analyzer, fn_name)
+    orig_exp = _fn_is_exp(analyzer, fn_name)
+    tags = fn_types.get(fn_name, [])
+
+    best_winner = None
+    recorded_changes = []
+    best_feedback = None
+
+    for idx, cand_raw in enumerate(cands, start=1):
+        valid_ast, spliced_src, cand_fn_src = validate_ai_candidate_ast(
+            tree, fn_name, cand_raw, allow_print=allow_print, allow_input=allow_input
+        )
+        title = f"AI CEGIS synthesis ({model_label}, R{round_num}.{idx})"
+        if not valid_ast:
+            ch = Change(title, "Rejected by AST security & purity sandbox before execution.",
+                        fn_name, before_fn_src, cand_raw[:1200], kind="synthesis")
+            ch.rule = "ai_cegis"
+            ch.status = "rejected"
+            ch.message = f"reverted by AST sandbox — {cand_fn_src}"
+            recorded_changes.append(ch)
+            if best_feedback is None:
+                best_feedback = {"round": round_num, "assistant_code": cand_raw, "reason": f"AST sandbox rejected candidate: {cand_fn_src}"}
+            continue
+
+        if _same_code(current_source, spliced_src):
+            if best_feedback is None:
+                best_feedback = {"round": round_num, "assistant_code": cand_fn_src, "reason": "Candidate is AST-identical to current implementation."}
+            continue
+
+        cand_after_cx = orig_before_cx
+        try:
+            cand_an = StaticAnalyzer(set_parents(ast.parse(spliced_src)))
+            cand_after_cx = str(cand_an.function_cost(fn_name))
+        except Exception:
+            pass
+
+        # 1. Strict domain-aware differential testing (150 budget / 120 target valid runs)
+        res = differential_test(
+            current_source, spliced_src, fn_name, tags,
+            n_tests=150, stop_at=120, min_valid=35, int_cap=orig_cap,
+            budget=1.8, slow=(0.001 if orig_exp else 0.01),
+            hints=hints, source_tree=tree,
+        )
+        ok, msg = res["ok"], res["msg"]
+        ver = {
+            "method": "CEGIS differential testing",
+            "inputs": res["run"],
+            "valid": res["valid"],
+            "exception_parity": res["exc"],
+            "capped": res.get("capped", False),
+            "budget_hit": res.get("budget_hit", False),
+        }
+        if res["valid"] == 0 and (ok or (res.get("inconclusive") and tags == [] and (stdin or "").strip())):
+            if program_fast and (program_stdout or "").strip():
+                ok_s, v_s, exc_s, msg_s = _verify_stdin_program(current_source, spliced_src, stdin, program_stdout)
+                ok, msg = ok_s, msg_s
+                ver = {"method": "CEGIS stdin perturbation check", "inputs": v_s + exc_s, "valid": v_s, "exception_parity": exc_s}
+            else:
+                ok = False
+                msg = "insufficient valid inputs to prove equivalence"
+
+        if not ok:
+            ch = Change(title, f"Proposed rewrite ({orig_before_cx} → {cand_after_cx}) failed semantic equivalence.",
+                        fn_name, before_fn_src, cand_fn_src, kind="synthesis")
+            ch.rule = "ai_cegis"
+            ch.status = "rejected"
+            ch.verification = ver
+            ch.message = f"reverted — counterexample found: {msg}"
+            recorded_changes.append(ch)
+            # Semantic counterexample has highest priority for Round 2 repair
+            best_feedback = {
+                "round": round_num,
+                "assistant_code": cand_fn_src,
+                "reason": f"Semantic equivalence failed: {msg}",
+                "counterexample": res.get("counterexample"),
+            }
+            continue
+
+        # 2. Strict interleaved A/B benchmark referee (must achieve >= 1.15x speedup AND clear 3-sigma noise)
+        with _quiet():
+            ab = ab_guard(current_source, spliced_src, fn_name, tags, exp_like=orig_exp)
+        if (not ab or not ab.get("ratio") or ab["ratio"] < 1.15) and tags:
+            saved = dict(STRATEGY)
+            set_strategy(list="unique", secondary="half", primary="n")
+            with _quiet():
+                ab_def = ab_guard(current_source, spliced_src, fn_name, tags, exp_like=orig_exp)
+            STRATEGY.update(saved)
+            if ab_def and ab_def.get("ratio") and (not ab or not ab.get("ratio") or ab_def["ratio"] > ab["ratio"]):
+                # Only use default shape if worst-case wasn't a regression
+                if not ab or not ab.get("ratio") or not ab_guard_regression(ab):
+                    ab = ab_def
+
+        ratio = (ab or {}).get("ratio")
+        noise = (ab or {}).get("noise") or 0.03
+        min_required = max(1.15, 1.0 + 3.0 * max(noise, 0.03))
+        if ratio is None or ratio < min_required:
+            ratio_str = f"{ratio:.2f}× at n={ab['n']}" if (ab and ratio) else "unmeasurable"
+            perf_reason = (
+                f"Passed {ver['valid']} differential tests, but measured {ratio_str} "
+                f"(referee requires >= {min_required:.2f}× speedup to accept an AI rewrite; static {orig_before_cx} → {cand_after_cx})."
+            )
+            ch = Change(title, f"Semantically valid ({orig_before_cx} → {cand_after_cx}), rejected by benchmark referee.",
+                        fn_name, before_fn_src, cand_fn_src, kind="synthesis")
+            ch.rule = "ai_cegis"
+            ch.status = "rejected"
+            ch.verification = ver
+            ch.ab = ({"ratio": ratio, "noise": noise, "n": ab["n"]} if ab and ratio else None)
+            ch.message = f"reverted — {perf_reason}"
+            recorded_changes.append(ch)
+            best_feedback = {
+                "round": round_num,
+                "assistant_code": cand_fn_src,
+                "reason": perf_reason + " Use a faster algorithm or eliminate Python-level per-element overhead.",
+            }
+            continue
+
+        # Candidate passed BOTH formal checks! Keep the fastest verified candidate in this round.
+        ch = Change(
+            f"AI CEGIS synthesis ({model_label}): `{fn_name}` ({orig_before_cx} → {cand_after_cx})",
+            (f"Synthesized by {model_label} (round {round_num}) and formally accepted after passing AST sandboxing, "
+             f"{ver['valid']} differential equivalence tests, and interleaved A/B benchmarking."),
+            fn_name, before_fn_src, cand_fn_src, kind="synthesis",
+        )
+        ch.rule = "ai_cegis"
+        ch.status = "applied"
+        ch.verification = ver
+        ch.ab = {"ratio": ratio, "noise": noise, "n": ab["n"]}
+        ch.message = (
+            f"verified on {ver['valid']} valid inputs"
+            + (f" (+{ver['exception_parity']} exception-parity runs)" if ver.get("exception_parity") else "")
+            + f"; A/B at n={ab['n']}: {ratio:.2f}× (noise ±{noise * 100:.0f}%)"
+        )
+        if best_winner is None or ratio > best_winner["ratio"]:
+            best_winner = {"spliced_src": spliced_src, "change": ch, "ratio": ratio}
+
+    if best_winner is not None:
+        _progress("ai", f"✔ AI CEGIS accepted `{fn_name}` ({best_winner['ratio']:.2f}× faster)", {"fn": fn_name, "ratio": best_winner["ratio"]})
+        out_changes = [c.to_json() for c in recorded_changes] + [best_winner["change"].to_json()]
+        return {
+            "accepted": True,
+            "new_source": best_winner["spliced_src"],
+            "changes": out_changes,
+            "applied_change": best_winner["change"].to_json(),
+            "candidates_tested": len(cands),
+            "best_ratio": best_winner["ratio"],
+            "feedback": None,
+        }
+
+    if recorded_changes:
+        _progress("ai", f"✘ AI CEGIS round {round_num} rejected on `{fn_name}`: {(best_feedback or {}).get('reason', '')[:110]}", {"fn": fn_name, "round": round_num})
+    return {
+        "accepted": False,
+        "new_source": current_source,
+        "changes": [c.to_json() for c in recorded_changes],
+        "candidates_tested": len(cands),
+        "feedback": best_feedback or {"round": round_num, "reason": "No candidate improved on current code."},
+    }
+
+
+

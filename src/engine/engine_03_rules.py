@@ -10,7 +10,13 @@ RULES = [
     {"id": "reverse_build", "layer": "algorithm", "name": "insert(0) loop → reversed copy", "desc": "Quadratic front insertion → one O(n) reversed copy."},
     {"id": "sliding_window_loop", "layer": "algorithm", "name": "Window-sum inner loop → sliding window + edge guards", "desc": "s = 0; for j in range(i, i+k): s += a[j] per window → O(1) update, O(1) space, exact `k <= 0` / `k > len(a)` guards."},
     {"id": "sliding_window", "layer": "algorithm", "name": "Fixed-size window sums → sliding window", "desc": "sum(a[i:i+k]) per window → O(1) update; keeps the original loop as a fallback only when k >= 1 cannot be proven."},
-    {"id": "dead_branch", "layer": "idiom", "name": "Reachability / dead-branch elimination", "desc": "Linear integer facts from loop bounds, earlier `if C: return/raise` guards and asserts prove guards true/false; dead branches are removed, true conjuncts dropped."},
+    {"id": "sliding_extrema", "layer": "algorithm", "name": "Sliding-window max/min → monotonic deque",
+     "desc": "O(n·k) window `max(a[i:i+k])` / `min(a[i:i+k])` (and inner-loop extrema) → O(n) monotonic `collections.deque` with exact int/bound guards."},
+    {"id": "inline_helper", "layer": "idiom", "name": "Pure helper inlining in loops",
+     "desc": "Inlines small non-recursive single-return pure helper calls inside loops to remove call-frame overhead and expose patterns to algorithmic rules."},
+    {"id": "loop_fusion", "layer": "idiom", "name": "Single-use comprehension fusion",
+     "desc": "Fuses adjacent producer→consumer list comprehensions when the intermediate list is dead and element expressions are not recomputed."},
+    {"id": "dead_branch", "layer": "idiom", "name": "Reachability / constant dead-branch elimination", "desc": "Linear integer facts from loop bounds, earlier `if C: return/raise` guards, asserts, and unmutated module constants prove guards true/false; dead branches are removed."},
     {"id": "dead_code", "layer": "idiom", "name": "Unused pure variables", "desc": "Pure assignments (and mutation-only statements on them) that are never read."},
     {"id": "pairs", "layer": "algorithm", "name": "Pair search → hash", "desc": "Two-sum, duplicate detection, pair counting."},
     {"id": "memo", "layer": "algorithm", "name": "Memoization", "desc": "Overlapping recursion → lru_cache."},
@@ -38,18 +44,20 @@ RULES = [
      "desc": "Manual `max`/`min` scans, element-equality counting, and first-index search loops → `max`/`min`/`.count()`/`.find()`/`.index()`."},
     {"id": "cleanup", "layer": "idiom", "name": "Cleanup", "desc": "if X: return True/False → return X; temp-before-return; unused pure assignments."},
     {"id": "idioms", "layer": "idiom", "name": "Loop idioms", "desc": "append→comprehension, accumulate→sum, flag→any."},
+    {"id": "ai_cegis", "layer": "synthesis", "name": "Neuro-symbolic AI synthesis (CEGIS)",
+     "desc": "Optional LLM candidate synthesis with AST sandbox, 120-run counterexample-guided repair, and A/B + A/A regression gating."},
     {"id": "fast_io", "layer": "advisory", "name": "Fast input() (advice only)", "desc": "Never applied automatically: sys.stdin.readline keeps the newline and returns '' at EOF."},
 ]
 
 KNOWN_GAPS = [
-    "No general asymptotic search: there is no IR / transformation lattice — only the fixed rules above fire.",
-    "Algorithm templates: max-subarray, subarray-sum-equals-K, LIS and fixed-window sums only. None yet for interval scheduling, sliding-window maximum, two-pointer sweeps, knapsack/DP rolling arrays, ternary search.",
-    "Reachability reasoning uses linear integer facts only (loop bounds, early returns, asserts). It cannot prove k >= 0 from nothing — an unvalidated parameter keeps a live fallback branch, reported as conditional complexity.",
+    "Deterministic rules cover fixed AST patterns; open-ended algorithmic synthesis requires enabling the optional Neuro-Symbolic AI (CEGIS) pass.",
+    "Deterministic algorithm templates cover max-subarray, subarray-sum-equals-K, LIS, fixed-window sums, and sliding-window max/min (monotonic deque); interval scheduling, knapsack/DP rolling arrays, and ternary search rely on AI synthesis.",
+    "Reachability reasoning uses linear integer facts and unmutated module constants only. It cannot prove k >= 0 from nothing — an unvalidated parameter keeps a live fallback branch, reported as conditional complexity.",
     "Join rewrites are kept even when CPython shows no gain (CPython hides quadratic str concatenation); their PyPy benefit is not measured here.",
-    "No deferred-modulo, bulk stdin/stdout rewriting, or recursion → iteration conversion.",
+    "No deferred-modulo, bulk stdin/stdout rewriting, or general recursion → iteration conversion in the deterministic rule set.",
     "No PyPy / Numba / Cython backends. Nothing here is benchmarked on a JIT.",
     "Prefix sums are exact for ints; float data can differ in the last bits.",
-    "Verification is randomized differential testing on small inputs, not a proof.",
+    "Verification is randomized + domain-aware differential testing on bounded inputs, not a formal SMT proof.",
 ]
 
 
@@ -1111,17 +1119,125 @@ def _splice_stmts(stmt, new):
     return False
 
 
+def _immutable_module_consts(tree):
+    """Return {name: literal_value} for top-level literal constants assigned exactly once and never mutated/rebound."""
+    cands = {}
+    for st in getattr(tree, "body", []):
+        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name) and isinstance(st.value, ast.Constant):
+            if isinstance(st.value.value, (bool, int, float, str, bytes, type(None))):
+                cands[st.targets[0].id] = st.value.value
+        elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and isinstance(st.value, ast.Constant):
+            if isinstance(st.value.value, (bool, int, float, str, bytes, type(None))):
+                cands[st.target.id] = st.value.value
+    if not cands:
+        return {}
+    bind_counts = {k: 0 for k in cands}
+    mut = mutated_names(tree)
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.id in bind_counts:
+            bind_counts[n.id] += 1
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name in bind_counts:
+            bind_counts[n.name] += 2
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            for alias in n.names:
+                nm = alias.asname or alias.name.split(".")[0]
+                if nm in bind_counts:
+                    bind_counts[nm] += 2
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            for nm in n.names:
+                if nm in bind_counts:
+                    bind_counts[nm] += 2
+    return {k: v for k, v in cands.items() if bind_counts.get(k) == 1 and k not in mut}
+
+
+def _eval_const_expr(node, env):
+    """Safely evaluate a side-effect-free constant/boolean/comparison expression under `env` -> (ok, val)."""
+    if isinstance(node, ast.Constant):
+        return True, node.value
+    if isinstance(node, ast.Name) and node.id in env:
+        return True, env[node.id]
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.Not, ast.USub, ast.UAdd)):
+        ok, v = _eval_const_expr(node.operand, env)
+        if not ok:
+            return False, None
+        if isinstance(node.op, ast.Not):
+            return True, (not v)
+        if isinstance(node.op, ast.USub) and isinstance(v, (int, float)):
+            return True, -v
+        if isinstance(node.op, ast.UAdd) and isinstance(v, (int, float)):
+            return True, +v
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            last = True
+            for sub in node.values:
+                ok, v = _eval_const_expr(sub, env)
+                if not ok:
+                    return False, None
+                last = v
+                if not v:
+                    return True, v
+            return True, last
+        if isinstance(node.op, ast.Or):
+            last = False
+            for sub in node.values:
+                ok, v = _eval_const_expr(sub, env)
+                if not ok:
+                    return False, None
+                last = v
+                if v:
+                    return True, v
+            return True, last
+    if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
+        ok_l, vl = _eval_const_expr(node.left, env)
+        ok_r, vr = _eval_const_expr(node.comparators[0], env)
+        if not (ok_l and ok_r):
+            return False, None
+        op = node.ops[0]
+        try:
+            if isinstance(op, ast.Eq):
+                return True, vl == vr
+            if isinstance(op, ast.NotEq):
+                return True, vl != vr
+            if isinstance(op, ast.Lt):
+                return True, vl < vr
+            if isinstance(op, ast.LtE):
+                return True, vl <= vr
+            if isinstance(op, ast.Gt):
+                return True, vl > vr
+            if isinstance(op, ast.GtE):
+                return True, vl >= vr
+            if isinstance(op, ast.Is):
+                return True, vl is vr
+            if isinstance(op, ast.IsNot):
+                return True, vl is not vr
+        except TypeError:
+            return False, None
+    return False, None
+
+
 def t_dead_branch(tree):
-    """Reachability pass.  Uses enclosing loop bounds, dominating `if C: return/raise` guards and asserts to
-    (a) delete branches whose guard is provably false, (b) drop provably-true conjuncts / inline provably-true branches."""
+    """Reachability pass.  Uses enclosing loop bounds, dominating `if C: return/raise` guards, asserts,
+    and unmutated module constants to (a) delete branches whose guard is provably false, (b) drop provably-true conjuncts."""
     changes = []
+    mod_consts = _immutable_module_consts(tree)
     for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
         fn = scope if isinstance(scope, ast.FunctionDef) else None
+        fn_shadow = ({a.arg for a in fn.args.args} | names_written(fn)) if fn is not None else set()
+        local_consts = {k: v for k, v in mod_consts.items() if k not in fn_shadow}
         alias = len_aliases(scope)
         for n in list(ast.walk(scope)):
             if not isinstance(n, (ast.If, ast.IfExp)) or _enclosing_function(n) is not fn:
                 continue
             mode, dropped, extra = simplify_guard(n.test, n, alias, scope)
+            if mode == "keep" and local_consts and (node_names(n.test) & set(local_consts.keys())):
+                ok_c, val_c = _eval_const_expr(n.test, local_consts)
+                if ok_c:
+                    used_c = sorted(node_names(n.test) & set(local_consts.keys()))
+                    desc_c = ", ".join(f"{k}={local_consts[k]!r}" for k in used_c)
+                    if bool(val_c):
+                        mode, dropped, extra = "true", [desc_c], None
+                    else:
+                        mode, dropped, extra = "false", [], f"{ast.unparse(n.test)} ({desc_c})"
             if mode == "keep":
                 continue
             is_stmt = isinstance(n, ast.If)
@@ -2174,6 +2290,482 @@ def t_linear_scan(tree):
     return changes
 
 
+_SAFE_INLINE_BUILTINS = {
+    "len", "abs", "min", "max", "int", "float", "bool", "str", "bytes",
+    "ord", "chr", "sum", "round", "pow", "divmod", "True", "False", "None",
+}
+
+
+class _NameSubst(ast.NodeTransformer):
+    def __init__(self, mapping):
+        self.mapping = mapping
+        self._shadow = []
+
+    def _with_bound(self, bound_ids, fn):
+        self._shadow.append(bound_ids)
+        try:
+            return fn()
+        finally:
+            self._shadow.pop()
+
+    def _is_shadowed(self, name):
+        return any(name in s for s in self._shadow)
+
+    def visit_Name(self, node):
+        if isinstance(node.ctx, ast.Load) and node.id in self.mapping and not self._is_shadowed(node.id):
+            return copy.deepcopy(self.mapping[node.id])
+        return node
+
+    def visit_Lambda(self, node):
+        bound = {a.arg for a in node.args.args + node.args.posonlyargs + node.args.kwonlyargs}
+        if node.args.vararg:
+            bound.add(node.args.vararg.arg)
+        if node.args.kwarg:
+            bound.add(node.args.kwarg.arg)
+        node.args.defaults = [self.visit(d) for d in node.args.defaults]
+        node.args.kw_defaults = [self.visit(d) if d is not None else None for d in node.args.kw_defaults]
+        node.body = self._with_bound(bound, lambda: self.visit(node.body))
+        return node
+
+    def _visit_comp(self, node):
+        acc_bound = set()
+        new_gens = []
+        for gen in node.generators:
+            gen.iter = self._with_bound(set(acc_bound), lambda g=gen: self.visit(g.iter))
+            acc_bound |= node_names(gen.target)
+            gen.ifs = [self._with_bound(set(acc_bound), lambda c=cnd: self.visit(c)) for cnd in gen.ifs]
+            new_gens.append(gen)
+        node.generators = new_gens
+        if isinstance(node, ast.DictComp):
+            node.key = self._with_bound(acc_bound, lambda: self.visit(node.key))
+            node.value = self._with_bound(acc_bound, lambda: self.visit(node.value))
+        else:
+            node.elt = self._with_bound(acc_bound, lambda: self.visit(node.elt))
+        return node
+
+    def visit_ListComp(self, node):
+        return self._visit_comp(node)
+
+    def visit_SetComp(self, node):
+        return self._visit_comp(node)
+
+    def visit_GeneratorExp(self, node):
+        return self._visit_comp(node)
+
+    def visit_DictComp(self, node):
+        return self._visit_comp(node)
+
+
+def _side_effect_free_expr(node):
+    """True when evaluating `node` cannot mutate state or perform I/O (may still raise LookupError/ZeroDivisionError)."""
+    for sub in ast.walk(node):
+        if isinstance(sub, (ast.Yield, ast.YieldFrom, ast.Await, ast.NamedExpr)):
+            return False
+        if isinstance(sub, ast.Call):
+            if not (isinstance(sub.func, ast.Name) and sub.func.id in _SAFE_INLINE_BUILTINS):
+                return False
+    return True
+
+
+def _is_cheap_inline_arg(node):
+    if isinstance(node, (ast.Name, ast.Constant)):
+        return True
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd, ast.Not)) and isinstance(node.operand, (ast.Name, ast.Constant)):
+        return True
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and isinstance(node.slice, (ast.Name, ast.Constant)):
+        return True
+    return False
+
+
+def _collect_inlineable_helpers(tree, mod_consts):
+    """Find small pure single-return top-level helper functions safe to inline at loop call sites."""
+    fn_defs = [n for n in getattr(tree, "body", []) if isinstance(n, ast.FunctionDef)]
+    if not fn_defs:
+        return {}
+    all_fn_counts = collections.Counter(
+        n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    )
+    mut = mutated_names(tree)
+    written_top = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            written_top.add(n.id)
+    helpers = {}
+    for h in fn_defs:
+        if all_fn_counts[h.name] != 1 or h.name in mut or h.name in written_top:
+            continue
+        if h.decorator_list or h.args.vararg or h.args.kwarg or h.args.kwonlyargs or h.args.posonlyargs or h.args.defaults:
+            continue
+        params = [a.arg for a in h.args.args]
+        if len(params) > 5:
+            continue
+        _, stmts = _fn_doc_and_stmts(h)
+        if len(stmts) != 1 or not isinstance(stmts[0], ast.Return) or stmts[0].value is None:
+            continue
+        ret_expr = stmts[0].value
+        if contains_node_type(ret_expr, (ast.Yield, ast.YieldFrom, ast.Await, ast.NamedExpr, ast.Lambda)):
+            continue
+        if len(list(ast.walk(ret_expr))) > 40:
+            continue
+        if not _side_effect_free_expr(ret_expr) or static_nondeterminism(h) is not None or purity_problem(h, memo=False) is not None:
+            continue
+        # Disallow calling user/external functions inside the helper (keeps inlining 1-step and cycle-free)
+        bad_call = False
+        for sub in ast.walk(ret_expr):
+            if isinstance(sub, ast.Call):
+                if isinstance(sub.func, ast.Name) and sub.func.id in _SAFE_INLINE_BUILTINS:
+                    continue
+                bad_call = True
+                break
+        if bad_call:
+            continue
+        comp_bound = set()
+        for sub in ast.walk(ret_expr):
+            if isinstance(sub, ast.comprehension):
+                comp_bound |= node_names(sub.target)
+        param_set = set(params)
+        free_refs = set()
+        use_counts = collections.Counter()
+        in_comp = set()
+        for sub in ast.walk(ret_expr):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                if sub.id in param_set:
+                    use_counts[sub.id] += 1
+                elif sub.id not in comp_bound:
+                    free_refs.add(sub.id)
+            if isinstance(sub, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                for inner in ast.walk(sub):
+                    if isinstance(inner, ast.Name) and inner.id in param_set:
+                        in_comp.add(inner.id)
+        allowed_globals = _SAFE_INLINE_BUILTINS | set(mod_consts.keys())
+        if not free_refs.issubset(allowed_globals):
+            continue
+        helpers[h.name] = {
+            "params": params,
+            "expr": ret_expr,
+            "uses": use_counts,
+            "in_comp": in_comp,
+            "globals": free_refs,
+        }
+    return helpers
+
+
+def t_inline_helper(tree):
+    """Inline calls to small pure single-return helper functions inside loops."""
+    mod_consts = _immutable_module_consts(tree)
+    helpers = _collect_inlineable_helpers(tree, mod_consts)
+    if not helpers:
+        return []
+    changes = []
+    for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        fn = scope if isinstance(scope, ast.FunctionDef) else None
+        if fn is not None and fn.name in helpers and len(fn.body) <= 2:
+            # A helper itself has no loops, skip fast
+            pass
+        caller_bound = ({a.arg for a in fn.args.args} | names_written(fn)) if fn is not None else set()
+        for node in ast.walk(scope):
+            for _, stmts in iter_stmt_lists(node):
+                for idx, stmt in enumerate(stmts):
+                    if _enclosing_function(stmt) is not fn or in_generated_fallback(stmt):
+                        continue
+                    in_loop = bool(enclosing_loops(stmt)) or isinstance(stmt, (ast.For, ast.While))
+                    if not in_loop:
+                        continue
+                    # Restrict compound statements to their header expression so we never rewrite whole loop blocks at once
+                    if isinstance(stmt, (ast.If, ast.While)):
+                        if not enclosing_loops(stmt):
+                            continue
+                        target_attr = "test"
+                        expr_root = stmt.test
+                    elif isinstance(stmt, ast.For):
+                        if not enclosing_loops(stmt):
+                            continue
+                        target_attr = "iter"
+                        expr_root = stmt.iter
+                    elif isinstance(stmt, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Return, ast.Expr)):
+                        target_attr = None
+                        expr_root = stmt
+                    else:
+                        continue
+
+                    inlined_names = []
+
+                    class _CallInliner(ast.NodeTransformer):
+                        def visit_Call(self, cnode):
+                            self.generic_visit(cnode)
+                            if not (isinstance(cnode.func, ast.Name) and cnode.func.id in helpers and not cnode.keywords):
+                                return cnode
+                            info = helpers[cnode.func.id]
+                            if fn is not None and cnode.func.id == fn.name:
+                                return cnode
+                            if len(cnode.args) != len(info["params"]):
+                                return cnode
+                            if info["globals"] & caller_bound:
+                                return cnode
+                            for p_nm, arg_n in zip(info["params"], cnode.args):
+                                if not _side_effect_free_expr(arg_n):
+                                    return cnode
+                                u = info["uses"][p_nm]
+                                if u == 0 and not isinstance(arg_n, (ast.Name, ast.Constant)):
+                                    return cnode
+                                if (u > 1 or p_nm in info["in_comp"]) and not _is_cheap_inline_arg(arg_n):
+                                    return cnode
+                            mapping = {p_nm: copy.deepcopy(arg_n) for p_nm, arg_n in zip(info["params"], cnode.args)}
+                            inlined_names.append(cnode.func.id)
+                            return _NameSubst(mapping).visit(copy.deepcopy(info["expr"]))
+
+                    stmt_copy = copy.deepcopy(stmt)
+                    if target_attr is not None:
+                        setattr(stmt_copy, target_attr, _CallInliner().visit(getattr(stmt_copy, target_attr)))
+                    else:
+                        stmt_copy = _CallInliner().visit(stmt_copy)
+                    if not inlined_names:
+                        continue
+                    ast.fix_missing_locations(stmt_copy)
+                    before_s = _stmts_src([stmt])
+                    after_s = _stmts_src([stmt_copy])
+                    if before_s == after_s:
+                        continue
+                    fn_disp = ", ".join(dict.fromkeys(f"{nm}()" for nm in inlined_names))
+                    changes.append(("replace_stmt", fn.name if fn else None, (stmts, idx, [stmt_copy]), Change(
+                        f"Inline pure helper {fn_disp} inside loop",
+                        "Eliminates per-iteration Python frame setup and exposes the underlying expression to downstream algorithmic and C-pushdown rules.",
+                        fn.name if fn else "<module>", before_s, after_s, kind="constant")))
+    return changes
+
+
+def t_sliding_extrema(tree):
+    """Rewrite O(n·k) sliding-window max/min loops into an O(n) monotonic `collections.deque`."""
+    changes = []
+    for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        fn = scope if isinstance(scope, ast.FunctionDef) else None
+        alias = len_aliases(scope)
+        mut = mutated_names(scope)
+        for node in ast.walk(scope):
+            for _, stmts in iter_stmt_lists(node):
+                for idx in range(len(stmts) - 1):
+                    s0, s1 = stmts[idx], stmts[idx + 1]
+                    if _enclosing_function(s0) is not fn or in_generated_fallback(s0):
+                        continue
+                    if not (isinstance(s0, ast.Assign) and len(s0.targets) == 1 and isinstance(s0.targets[0], ast.Name)
+                            and isinstance(s0.value, ast.List) and not s0.value.elts):
+                        continue
+                    if not (isinstance(s1, ast.For) and isinstance(s1.target, ast.Name) and not s1.orelse):
+                        continue
+                    out_var = s0.targets[0].id
+                    i_var = s1.target.id
+                    ra = _range_args(s1.iter)
+                    if ra is None:
+                        continue
+                    r_lo, r_hi = ra
+                    if not (is_const_int(r_lo) and r_lo.value == 0):
+                        continue
+                    hi_lin = lin_parse(r_hi, alias)
+                    if hi_lin is None or hi_lin.get("#", 0) != 1:
+                        continue
+                    # Expect `1 * len:seq + (-1) * k + 1`
+                    seq_keys = [sy[4:] for sy, c in hi_lin.items() if sy.startswith("len:") and c == 1]
+                    k_keys = [sy for sy, c in hi_lin.items() if sy != "#" and not sy.startswith("len:") and c == -1]
+                    if len(seq_keys) != 1 or len(k_keys) != 1 or len(hi_lin) != 3:
+                        continue
+                    seq, k_var = seq_keys[0], k_keys[0]
+                    if seq in mut or len({out_var, i_var, seq, k_var}) != 4:
+                        continue
+                    if k_var in names_written(s1) or seq in names_written(s1):
+                        continue
+
+                    which = None
+                    dead_temps = {i_var}
+                    # Shape S1: `out.append(max(seq[i:i+k]))` or `w = max(seq[i:i+k]); out.append(w)`
+                    ext_call = None
+                    if len(s1.body) == 1 and isinstance(s1.body[0], ast.Expr) and isinstance(s1.body[0].value, ast.Call):
+                        ap = s1.body[0].value
+                        if call_name(ap) == ".append" and is_name(ap.func.value, out_var) and len(ap.args) == 1 and not ap.keywords:
+                            ext_call = ap.args[0]
+                    elif (len(s1.body) == 2 and isinstance(s1.body[0], ast.Assign) and len(s1.body[0].targets) == 1
+                          and isinstance(s1.body[0].targets[0], ast.Name) and isinstance(s1.body[1], ast.Expr)
+                          and isinstance(s1.body[1].value, ast.Call)):
+                        w_var = s1.body[0].targets[0].id
+                        ap = s1.body[1].value
+                        if w_var not in {out_var, seq, k_var} and call_name(ap) == ".append" and is_name(ap.func.value, out_var) \
+                                and len(ap.args) == 1 and is_name(ap.args[0], w_var):
+                            ext_call = s1.body[0].value
+                            dead_temps.add(w_var)
+                    if (isinstance(ext_call, ast.Call) and isinstance(ext_call.func, ast.Name)
+                            and ext_call.func.id in ("max", "min") and len(ext_call.args) == 1 and not ext_call.keywords):
+                        sl_arg = ext_call.args[0]
+                        if (isinstance(sl_arg, ast.Subscript) and is_name(sl_arg.value, seq)
+                                and isinstance(sl_arg.slice, ast.Slice) and sl_arg.slice.step is None
+                                and sl_arg.slice.lower is not None and sl_arg.slice.upper is not None):
+                            lo_s = lin_parse(sl_arg.slice.lower, alias)
+                            hi_s = lin_parse(sl_arg.slice.upper, alias)
+                            if lo_s == {i_var: 1} and hi_s == {i_var: 1, k_var: 1}:
+                                which = ext_call.func.id
+
+                    # Shape S2: `m = seq[i]; for j in range(i [+ 1], i + k): if seq[j] > m: m = seq[j]; out.append(m)`
+                    if which is None and len(s1.body) == 3:
+                        st_init, st_in, st_ap = s1.body
+                        if (isinstance(st_init, ast.Assign) and len(st_init.targets) == 1 and isinstance(st_init.targets[0], ast.Name)
+                                and isinstance(st_init.value, ast.Subscript) and is_name(st_init.value.value, seq) and is_name(st_init.value.slice, i_var)
+                                and isinstance(st_in, ast.For) and isinstance(st_in.target, ast.Name) and not st_in.orelse
+                                and len(st_in.body) == 1 and isinstance(st_in.body[0], ast.If) and not st_in.body[0].orelse
+                                and len(st_in.body[0].body) == 1 and isinstance(st_in.body[0].body[0], ast.Assign)
+                                and isinstance(st_ap, ast.Expr) and isinstance(st_ap.value, ast.Call)
+                                and call_name(st_ap.value) == ".append" and is_name(st_ap.value.func.value, out_var)
+                                and len(st_ap.value.args) == 1):
+                            m_var = st_init.targets[0].id
+                            j_var = st_in.target.id
+                            ira = _range_args(st_in.iter)
+                            upd = st_in.body[0].body[0]
+                            icmp = st_in.body[0].test
+                            if (ira and is_name(st_ap.value.args[0], m_var)
+                                    and len({m_var, j_var, out_var, seq, k_var, i_var}) == 6
+                                    and len(upd.targets) == 1 and is_name(upd.targets[0], m_var)
+                                    and isinstance(upd.value, ast.Subscript) and is_name(upd.value.value, seq) and is_name(upd.value.slice, j_var)
+                                    and isinstance(icmp, ast.Compare) and len(icmp.ops) == 1):
+                                ilo_l, ihi_l = lin_parse(ira[0], alias), lin_parse(ira[1], alias)
+                                if ilo_l in ({i_var: 1}, {i_var: 1, "#": 1}) and ihi_l == {i_var: 1, k_var: 1}:
+                                    L, op, R = icmp.left, icmp.ops[0], icmp.comparators[0]
+                                    is_sj = lambda e: isinstance(e, ast.Subscript) and is_name(e.value, seq) and is_name(e.slice, j_var)
+                                    if (is_sj(L) and is_name(R, m_var) and isinstance(op, ast.Gt)) or (is_name(L, m_var) and is_sj(R) and isinstance(op, ast.Lt)):
+                                        which = "max"
+                                        dead_temps |= {m_var, j_var}
+                                    elif (is_sj(L) and is_name(R, m_var) and isinstance(op, ast.Lt)) or (is_name(L, m_var) and is_sj(R) and isinstance(op, ast.Gt)):
+                                        which = "min"
+                                        dead_temps |= {m_var, j_var}
+
+                    if which is None or _names_used_after(scope, [s0, s1], dead_temps):
+                        continue
+                    used = _all_names(tree)
+                    vn = _fresh("_n", used)
+                    vdq = _fresh("_dq", used)
+                    vap = _fresh("_dq_ap", used)
+                    vpop = _fresh("_dq_pop", used)
+                    vpopl = _fresh("_dq_popl", used)
+                    voap = _fresh("_out_ap", used)
+                    vi = _fresh("_wi", used)
+                    vx = _fresh("_wx", used)
+                    pop_cmp = "<=" if which == "max" else ">="
+                    fast_src = (
+                        f"{vn} = len({seq})\n"
+                        f"if {vn} < {k_var}:\n"
+                        f"    {out_var} = []\n"
+                        f"elif {k_var} == 1:\n"
+                        f"    {out_var} = list({seq})\n"
+                        f"else:\n"
+                        f"    {vdq} = collections.deque()\n"
+                        f"    {out_var} = []\n"
+                        f"    {vap} = {vdq}.append\n"
+                        f"    {vpop} = {vdq}.pop\n"
+                        f"    {vpopl} = {vdq}.popleft\n"
+                        f"    {voap} = {out_var}.append\n"
+                        f"    for {vi}, {vx} in enumerate({seq}):\n"
+                        f"        while {vdq} and {seq}[{vdq}[-1]] {pop_cmp} {vx}:\n"
+                        f"            {vpop}()\n"
+                        f"        {vap}({vi})\n"
+                        f"        if {vdq}[0] <= {vi} - {k_var}:\n"
+                        f"            {vpopl}()\n"
+                        f"        if {vi} >= {k_var} - 1:\n"
+                        f"            {voap}({seq}[{vdq}[0]])"
+                    )
+                    guard_src = f"isinstance({seq}, (list, tuple)) and type({k_var}) is int and {k_var} >= 1 and all(type(v) is int for v in {seq})"
+                    guarded = ast.fix_missing_locations(ast.If(
+                        test=ast.parse(guard_src, mode="eval").body,
+                        body=ast.parse(fast_src).body,
+                        orelse=[copy.deepcopy(s0), copy.deepcopy(s1)],
+                    ))
+                    changes.append(("replace_region", fn.name if fn else None, (stmts, idx, 2, [guarded], ["collections"]), Change(
+                        f"Sliding-window `{which}` → O(n) monotonic `deque`",
+                        f"Each index enters and leaves the monotonic deque at most once (O(n) amortized vs O(n·k) slice/loop scans), guarded for exact `int` inputs and `k >= 1`.",
+                        fn.name if fn else "<module>", _stmts_src([s0, s1]), _stmts_src([guarded]), kind="complexity")))
+    return changes
+
+
+def t_loop_fusion(tree):
+    """Fuse adjacent single-use producer -> consumer list comprehensions without duplicating element work."""
+    changes = []
+    for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        fn = scope if isinstance(scope, ast.FunctionDef) else None
+        for node in ast.walk(scope):
+            for _, stmts in iter_stmt_lists(node):
+                for idx in range(len(stmts) - 1):
+                    s0, s1 = stmts[idx], stmts[idx + 1]
+                    if _enclosing_function(s0) is not fn or in_generated_fallback(s0):
+                        continue
+                    if not (isinstance(s0, ast.Assign) and len(s0.targets) == 1 and isinstance(s0.targets[0], ast.Name)
+                            and isinstance(s0.value, ast.ListComp) and len(s0.value.generators) == 1):
+                        continue
+                    b_var = s0.targets[0].id
+                    lc0 = s0.value
+                    g0 = lc0.generators[0]
+                    if g0.is_async or not isinstance(g0.target, ast.Name) or contains_node_type(lc0, (ast.NamedExpr,)):
+                        continue
+                    x_var = g0.target.id
+                    if b_var == x_var or b_var in node_names(g0.iter):
+                        continue
+                    # Consumer s1: either `c = [g_expr for y in b if ...]` or `return [g_expr for y in b if ...]`
+                    c_target = None
+                    lc1 = None
+                    if isinstance(s1, ast.Assign) and len(s1.targets) == 1 and isinstance(s1.targets[0], ast.Name) and isinstance(s1.value, ast.ListComp):
+                        c_target = s1.targets[0].id
+                        lc1 = s1.value
+                    elif isinstance(s1, ast.Return) and isinstance(s1.value, ast.ListComp):
+                        lc1 = s1.value
+                    if lc1 is None or len(lc1.generators) != 1 or contains_node_type(lc1, (ast.NamedExpr,)):
+                        continue
+                    g1 = lc1.generators[0]
+                    if g1.is_async or not isinstance(g1.target, ast.Name) or not is_name(g1.iter, b_var):
+                        continue
+                    y_var = g1.target.id
+                    # Ensure intermediate list `b_var` is dead after s1 (unless s1 overwrites `b_var` or returns)
+                    if c_target is not None and c_target != b_var and _names_used_after(scope, [s0, s1], {b_var}):
+                        continue
+                    # Ensure `b_var` is not referenced inside lc1's elt or ifs (unless shadowed by `y_var == b_var`)
+                    if y_var != b_var:
+                        if any(isinstance(sub, ast.Name) and sub.id == b_var for sub in ast.walk(lc1.elt)):
+                            continue
+                        if any(isinstance(sub, ast.Name) and sub.id == b_var for cnd in g1.ifs for sub in ast.walk(cnd)):
+                            continue
+                    # Purity check
+                    if not (_pure(lc0.elt) and all(_pure(cnd) for cnd in g0.ifs) and _pure(lc1.elt) and all(_pure(cnd) for cnd in g1.ifs)):
+                        continue
+                    # Variable capture check: `x_var` must not capture free variables in lc1
+                    if x_var != y_var:
+                        free_lc1 = (node_names(lc1.elt) | set().union(*(node_names(cnd) for cnd in g1.ifs))) - {y_var}
+                        if x_var in free_lc1:
+                            continue
+                    # Zero-recomputation rule: either lc0.elt is trivial (`Name`/`Constant`) OR (`y_var` used <= 1 time and no g1.ifs)
+                    y_uses = sum(
+                        1 for root_e in ([lc1.elt] + list(g1.ifs))
+                        for sub in ast.walk(root_e)
+                        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id == y_var
+                    )
+                    if not (isinstance(lc0.elt, (ast.Name, ast.Constant)) or (y_uses <= 1 and not g1.ifs)):
+                        continue
+                    subst = _NameSubst({y_var: copy.deepcopy(lc0.elt)})
+                    new_elt = subst.visit(copy.deepcopy(lc1.elt))
+                    new_ifs = [copy.deepcopy(cnd) for cnd in g0.ifs] + [subst.visit(copy.deepcopy(cnd)) for cnd in g1.ifs]
+                    fused_lc = ast.ListComp(
+                        elt=new_elt,
+                        generators=[ast.comprehension(
+                            target=copy.deepcopy(g0.target),
+                            iter=copy.deepcopy(g0.iter),
+                            ifs=new_ifs,
+                            is_async=0,
+                        )],
+                    )
+                    if c_target is not None:
+                        new_stmt = ast.Assign(targets=[ast.Name(id=c_target, ctx=ast.Store())], value=fused_lc)
+                    else:
+                        new_stmt = ast.Return(value=fused_lc)
+                    ast.fix_missing_locations(new_stmt)
+                    changes.append(("replace_region", fn.name if fn else None, (stmts, idx, 2, [new_stmt], []), Change(
+                        f"Fuse single-use comprehension `{b_var}` into consumer",
+                        f"Eliminates the intermediate list `{b_var}` and second loop pass without recomputing element expressions.",
+                        fn.name if fn else "<module>", _stmts_src([s0, s1]), _stmts_src([new_stmt]), kind="constant")))
+    return changes
+
+
 def _already_guarded_fn(fn_name):
     tree = _REWRITE_TREE.get("tree")
     if tree is None or not fn_name:
@@ -2289,6 +2881,7 @@ PORTABLE_RULES = {"direct_join", "strjoin"}
 _LAST_GATE = {}
 
 _FINDERS = {
+    "inline_helper": lambda t, a: t_inline_helper(t),
     "algo": lambda t, a: t_algo_templates(t),
     "pairs": lambda t, a: t_pair_patterns(t),
     "memo": lambda t, a: t_memoize(t, a),
@@ -2307,6 +2900,7 @@ _FINDERS = {
     "reverse_build": lambda t, a: t_reverse_build(t),
     "sliding_window_loop": lambda t, a: t_sliding_window_loop(t),
     "sliding_window": lambda t, a: t_sliding_window(t),
+    "sliding_extrema": lambda t, a: t_sliding_extrema(t),
     "linear_scan": lambda t, a: t_linear_scan(t),
     "idioms": lambda t, a: t_idioms(t),
     "canon_reverse": lambda t, a: t_canon_reverse(t),
@@ -2315,6 +2909,7 @@ _FINDERS = {
     "palindrome_general": lambda t, a: t_palindrome_general(t, _CURRENT_FN_TYPES),
     "bracket_balance": lambda t, a: t_bracket_balance(t),
     "char_check": lambda t, a: t_char_validation(t),
+    "loop_fusion": lambda t, a: t_loop_fusion(t),
     "manual_seq_eq": lambda t, a: t_manual_seq_eq(t),
     "dead_len": lambda t, a: t_dead_len_check(t),
     "hoist": lambda t, a: t_hoist(t),
@@ -2325,6 +2920,7 @@ _FINDERS = {
 }
 
 _CONSTANT_FACTOR_MULTI_PASS = {
+    "inline_helper", "sliding_extrema", "loop_fusion",
     "nested_eq", "direct_join", "dead_len", "manual_seq_eq", "algo", "prefix_sum",
     "canon_reverse", "canon_revrange", "canon_diagonal", "palindrome_general", "cleanup",
     "idioms", "linear_scan", "bracket_balance", "char_check",
@@ -2332,10 +2928,10 @@ _CONSTANT_FACTOR_MULTI_PASS = {
 }
 
 # Phased pipeline (do NOT interleave; complete one phase before the next):
-#   1. algorithmic — asymptotic wins (Kadane/LIS/hashmap/prefix-sum/Counter/memoize/sort/queues)
+#   1. algorithmic — helper inlining + asymptotic wins (Kadane/LIS/hashmap/prefix-sum/Counter/memoize/sort/queues/monotonic-deque)
 #   2. canonicalization — normalize code into forms Phase 3 can recognize
-#   3. idiom — recognize palindrome / seq-eq / dead length / hoisting / bracket & char C pushdowns
-#   4. dead-code — reachability elimination + unused variables
+#   3. idiom — recognize palindrome / seq-eq / loop fusion / dead length / hoisting / bracket & char C pushdowns
+#   4. dead-code — reachability + module-constant elimination + unused variables
 #   5. cleanup — booleans, temps, single-expression collapse
 PHASES = [
     "algorithmic",
@@ -2345,11 +2941,11 @@ PHASES = [
     "cleanup",
 ]
 PHASE_ORDER = {
-    "algorithmic": ["algo", "count_diff", "reverse_build", "pairs", "memo", "prime", "sort", "membership",
+    "algorithmic": ["inline_helper", "algo", "count_diff", "reverse_build", "pairs", "memo", "prime", "sort", "membership",
                     "shadow_set", "counter", "nested_eq", "deque", "closed_form", "direct_join", "strjoin",
-                    "sliding_window_loop", "sliding_window", "prefix_sum", "hoist", "linear_scan", "idioms"],
+                    "sliding_window_loop", "sliding_window", "sliding_extrema", "prefix_sum", "hoist", "linear_scan", "idioms"],
     "canonicalization": ["canon_reverse", "canon_revrange", "canon_diagonal"],
-    "idiom": ["manual_seq_eq", "palindrome_general", "bracket_balance", "char_check", "dead_len"],
+    "idiom": ["loop_fusion", "manual_seq_eq", "palindrome_general", "bracket_balance", "char_check", "dead_len"],
     "dead_code": ["dead_branch", "dead_code"],
     "cleanup": ["cleanup", "fast_io"],
 }

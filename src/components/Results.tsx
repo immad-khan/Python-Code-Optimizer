@@ -138,7 +138,17 @@ function ChangeItem({ c }: { c: Change }) {
         <span className="flex-1">
           <span className="text-sm font-medium text-slate-100">{c.title}</span>
           {c.function && <span className="ml-2 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">{c.function}</span>}
-          {c.rule && <span className="ml-2 rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">rule: {c.rule}</span>}
+          {c.rule && (
+            <span
+              className={`ml-2 rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                c.rule === "ai_cegis"
+                  ? "border-fuchsia-500/40 bg-fuchsia-500/15 text-fuchsia-300"
+                  : "border-sky-500/30 bg-sky-500/10 text-sky-300"
+              }`}
+            >
+              {c.rule === "ai_cegis" ? "CEGIS AI" : `rule: ${c.rule}`}
+            </span>
+          )}
         </span>
         <span className="text-slate-500">{open ? "−" : "+"}</span>
       </button>
@@ -326,6 +336,34 @@ export function Results({ r }: { r: PipelineResult }) {
         </div>
       </div>
 
+      {r.ai_synthesis?.enabled && (
+        <div className="rounded-xl border border-fuchsia-500/30 bg-fuchsia-500/5 px-4 py-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="rounded bg-fuchsia-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-fuchsia-300">
+                Neuro-Symbolic CEGIS
+              </span>
+              <span className="font-mono text-slate-200">{r.ai_synthesis.model}</span>
+              <span className="text-slate-500">· mode: {r.ai_synthesis.mode}</span>
+            </div>
+            <div className="font-mono text-[11px] text-slate-300">
+              {r.ai_synthesis.candidates_tested} candidate(s) sandboxed ·{" "}
+              <span className="text-emerald-300">{r.ai_synthesis.accepted_count} accepted</span> ·{" "}
+              <span className="text-rose-300">{r.ai_synthesis.rejected_count} reverted</span>
+              {r.ai_synthesis.repaired_via_cegis > 0 && (
+                <span className="text-fuchsia-300"> · {r.ai_synthesis.repaired_via_cegis} repaired via counterexample</span>
+              )}
+            </div>
+          </div>
+          {r.ai_synthesis.note && <div className="mt-1 text-[11px] text-slate-400">{r.ai_synthesis.note}</div>}
+          {r.ai_synthesis.error && (
+            <div className="mt-1 text-[11px] text-amber-300">
+              ⚠ AI endpoint unreachable ({r.ai_synthesis.error}) — deterministic compiler optimizations are still verified and shown above.
+            </div>
+          )}
+        </div>
+      )}
+
       {(origErr || optErr) && (
         <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-100">
           <b>Runtime error</b>
@@ -477,10 +515,16 @@ export function Results({ r }: { r: PipelineResult }) {
       {tab === "rules" && (
         <section className="space-y-4">
           <div className="rounded-xl border border-slate-800 bg-[#0b1120] p-4">
-            {(["algorithm", "idiom", "advisory"] as const).map((layer) => (
+            {(["algorithm", "idiom", "synthesis", "advisory"] as const).map((layer) => (
               <div key={layer} className="mb-3">
                 <div className="mb-1 text-[10px] uppercase tracking-wider text-sky-300/80">
-                  {layer === "algorithm" ? "Algorithmic" : layer === "idiom" ? "Idiom & cleanup" : "Advice (never auto-applied)"}
+                  {layer === "algorithm"
+                    ? "Algorithmic & Interprocedural"
+                    : layer === "idiom"
+                    ? "Idiom, Loop Fusion & C-Pushdown"
+                    : layer === "synthesis"
+                    ? "Neuro-Symbolic AI Synthesis (Opt-In CEGIS Referee)"
+                    : "Advice (never auto-applied)"}
                 </div>
                 {(r.rules ?? []).filter((x) => x.layer === layer).map((x) => (
                   <RuleRow key={x.id} r={x} />

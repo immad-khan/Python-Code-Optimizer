@@ -8,6 +8,7 @@ const STAGE_STYLE: Record<string, { dot: string; label: string }> = {
   run: { dot: "bg-amber-400", label: "RUN" },
   bench: { dot: "bg-cyan-400", label: "BENCH" },
   optimize: { dot: "bg-emerald-400", label: "OPT" },
+  ai: { dot: "bg-fuchsia-400", label: "CEGIS" },
   done: { dot: "bg-emerald-300", label: "DONE" },
   error: { dot: "bg-rose-400", label: "ERR" },
 };

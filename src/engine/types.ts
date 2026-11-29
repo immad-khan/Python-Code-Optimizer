@@ -84,7 +84,7 @@ export interface Change {
   function: string | null;
   before: string;
   after: string;
-  kind: "complexity" | "constant" | "advice";
+  kind: "complexity" | "constant" | "advice" | "synthesis";
   status: ChangeStatus;
   message: string;
   rule?: string | null;
@@ -131,7 +131,7 @@ export interface VerificationSummary {
 
 export interface RuleInfo {
   id: string;
-  layer: "algorithm" | "idiom" | "advisory";
+  layer: "algorithm" | "idiom" | "advisory" | "synthesis";
   name: string;
   desc: string;
   fired: boolean;
@@ -212,7 +212,32 @@ export interface PipelineResult {
   stdin_hint?: string | null;
   program?: { status: string; message: string; orig_ms: number | null; opt_ms: number | null; ratio?: number | null; shown: boolean } | null;
   contest_template?: string | null;
+  ai_synthesis?: AISynthesisSummary | null;
   elapsed_ms: number;
+}
+
+export interface AIConfig {
+  enabled: boolean;
+  provider: "ollama" | "openrouter" | "groq" | "openai" | "custom";
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+  mode: "smart" | "always";
+  maxRounds: number;
+}
+
+export interface AISynthesisSummary {
+  enabled: boolean;
+  model: string;
+  mode: "smart" | "always";
+  tasks_considered: number;
+  rounds_used: number;
+  candidates_tested: number;
+  accepted_count: number;
+  rejected_count: number;
+  repaired_via_cegis: number;
+  note?: string;
+  error?: string;
 }
 
 export interface ProgressEvent {
@@ -235,4 +260,6 @@ export type WorkerOut =
   | { type: "result"; id: number; result: PipelineResult }
   | { type: "error"; id?: number; message: string };
 
-export type WorkerIn = { type: "init" } | { type: "analyze"; id: number; code: string; hints?: string; stdin?: string };
+export type WorkerIn =
+  | { type: "init" }
+  | { type: "analyze"; id: number; code: string; hints?: string; stdin?: string; ai?: AIConfig };
