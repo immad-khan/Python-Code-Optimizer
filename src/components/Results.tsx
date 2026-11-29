@@ -18,7 +18,7 @@ export class ResultsBoundary extends Component<{ children: ReactNode; resetKey?:
     return (
       <div className="rounded-2xl border border-rose-200 bg-rose-50 p-5 text-sm text-rose-900">
         <div className="font-semibold">The results view failed to render.</div>
-        <div className="mt-1 text-xs text-rose-700">The analysis finished, but the panel could not display it. The engine was not affected.</div>
+        <div className="mt-1 text-xs text-rose-700">The analysis finished, but the panel could not display it.</div>
         <pre className="mt-2 overflow-auto rounded-lg border border-rose-200 bg-white p-2.5 font-mono text-[11px] text-rose-700">
           {String(this.state.error.message)}
         </pre>
@@ -26,7 +26,7 @@ export class ResultsBoundary extends Component<{ children: ReactNode; resetKey?:
           onClick={() => this.setState({ error: null })}
           className="mt-3 rounded-full border border-rose-300 bg-white px-3.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-100"
         >
-          Try again
+          Retry
         </button>
       </div>
     );
@@ -53,40 +53,35 @@ function fmtRatio(ratio: number | null | undefined) {
   return ratio >= 1 ? `${ratio.toFixed(ratio >= 100 ? 0 : 2)}×` : `${(1 / ratio).toFixed(2)}× slower`;
 }
 
-const STATUS_STYLE: Record<string, { box: string; badge: string; label: string; icon: string; msg: string }> = {
+const STATUS_STYLE: Record<string, { box: string; badge: string; label: string; msg: string }> = {
   applied: {
     box: "border-emerald-200/90 bg-emerald-50/40",
     badge: "bg-emerald-100 text-emerald-800 border border-emerald-200",
-    label: "verified",
-    icon: "✓",
+    label: "applied",
     msg: "text-emerald-700",
   },
   inconclusive: {
     box: "border-amber-200 bg-amber-50/40",
     badge: "bg-amber-100 text-amber-800 border border-amber-200",
     label: "inconclusive",
-    icon: "?",
     msg: "text-amber-700",
   },
   rejected: {
     box: "border-slate-200 bg-white",
     badge: "bg-rose-50 text-rose-700 border border-rose-200",
     label: "reverted",
-    icon: "✘",
     msg: "text-rose-600",
   },
   skipped: {
     box: "border-slate-200/80 bg-slate-50/60",
     badge: "bg-slate-200/70 text-slate-700",
     label: "skipped",
-    icon: "⏭",
     msg: "text-slate-500",
   },
   suggested: {
     box: "border-violet-200 bg-violet-50/40",
     badge: "bg-violet-100 text-violet-800 border border-violet-200",
-    label: "advice only",
-    icon: "ℹ",
+    label: "advice",
     msg: "text-violet-700",
   },
 };
@@ -172,7 +167,7 @@ function ChangeItem({ c }: { c: Change }) {
   const [open, setOpen] = useState(c.status === "applied" || c.status === "inconclusive");
   const st = STATUS_STYLE[c.status] ?? STATUS_STYLE.skipped;
   return (
-    <div className={`rounded-2xl border p-3.5 shadow-2xs transition ${st.box}`}>
+    <div className={`rounded-2xl border p-3.5 transition ${st.box}`}>
       <button onClick={() => setOpen(!open)} className="flex w-full items-start gap-3 text-left">
         <span className={`mt-0.5 shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${st.badge}`}>
           {st.label}
@@ -192,7 +187,7 @@ function ChangeItem({ c }: { c: Change }) {
                   : "border-violet-200 bg-violet-50 text-violet-700"
               }`}
             >
-              {c.rule === "ai_cegis" ? "✦ CEGIS AI" : `rule: ${c.rule}`}
+              {c.rule === "ai_cegis" ? "llm" : `rule: ${c.rule}`}
             </span>
           )}
         </span>
@@ -215,9 +210,7 @@ function ChangeItem({ c }: { c: Change }) {
               <pre className="overflow-auto p-2.5 font-mono text-[11.5px] leading-5 text-emerald-950">{c.after}</pre>
             </div>
           </div>
-          <p className={`font-medium text-[11.5px] ${st.msg}`}>
-            {st.icon} {c.message}
-          </p>
+          <p className={`text-[11.5px] font-medium ${st.msg}`}>{c.message}</p>
         </div>
       )}
     </div>
@@ -225,7 +218,7 @@ function ChangeItem({ c }: { c: Change }) {
 }
 
 function RuleRow({ r }: { r: RuleInfo }) {
-  const tag = r.fired ? "fired" : r.suggested ? "advised" : r.skipped ? "skipped" : "idle";
+  const tag = r.fired ? "fired" : r.suggested ? "advised" : r.skipped ? "skipped" : "not fired";
   const tone = r.fired
     ? "bg-emerald-100 text-emerald-800 border border-emerald-200"
     : r.suggested
@@ -235,7 +228,7 @@ function RuleRow({ r }: { r: RuleInfo }) {
     : "bg-slate-100 text-slate-500 border border-slate-200/70";
   return (
     <div className="flex items-start gap-3 border-t border-slate-100 py-2.5 first:border-t-0">
-      <span className={`mt-0.5 w-20 shrink-0 rounded-full px-2 py-0.5 text-center text-[10px] font-semibold uppercase tracking-wider ${tone}`}>
+      <span className={`mt-0.5 w-24 shrink-0 rounded-full px-2 py-0.5 text-center text-[10px] font-semibold uppercase tracking-wider ${tone}`}>
         {tag}
       </span>
       <div className="text-xs">
@@ -256,7 +249,7 @@ function ReportTable({ rows }: { rows: Row[] }) {
         <thead className="border-b border-slate-100 bg-slate-50/80 text-[10.5px] font-semibold uppercase tracking-wider text-slate-500">
           <tr>
             <th className="px-4 py-3">function</th>
-            <th className="px-4 py-3">verified passes</th>
+            <th className="px-4 py-3">applied</th>
             <th className="px-4 py-3">skipped (reason)</th>
             <th className="px-4 py-3">static before → after</th>
             <th className="px-4 py-3">speed-up (median ± spread)</th>
@@ -295,7 +288,7 @@ function ReportTable({ rows }: { rows: Row[] }) {
           {rows.length === 0 && (
             <tr>
               <td colSpan={6} className="px-4 py-8 text-center text-slate-400">
-                No top-level functions were found in this module.
+                No functions found.
               </td>
             </tr>
           )}
@@ -351,80 +344,27 @@ export function Results({ r }: { r: PipelineResult }) {
     </button>
   );
 
-  // VeriFlow Verification Check Pills (matching the "Verification · 6 checks" card language)
-  const checks = [
-    {
-      label: "Syntax / AST",
-      ok: !origErr && !optErr,
-      value: !origErr && !optErr ? "valid" : "runtime error",
-    },
-    {
-      label: "Diff Equivalence",
-      ok: p?.final_verification_ok !== false,
-      value: identical ? "byte-identical" : `${p?.normal_runs_total ?? 0} runs passed`,
-    },
-    {
-      label: "Exception Parity",
-      ok: true,
-      value: `${p?.both_raised_total ?? 0} matched`,
-    },
-    {
-      label: "A/A Noise Control",
-      ok: trustworthy !== false,
-      value: control != null ? `${(control * 100).toFixed(1)}% (≤ 5%)` : "unchanged",
-    },
-    {
-      label: "Idempotence",
-      ok: p?.converged !== false,
-      value: p?.converged !== false ? "converged" : "non-converged",
-    },
-  ];
-
   return (
     <div className="space-y-4">
-      {/* ---- VeriFlow Verification Gate Strip ---- */}
-      <div className="veriflow-card rounded-2xl p-4">
-        <div className="mb-3 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-bold tracking-tight text-slate-900">Verification Gate · Final Proof</span>
-            <span className="rounded-full bg-violet-50 px-2.5 py-0.5 text-[10.5px] font-semibold text-violet-700 ring-1 ring-violet-200/80">
-              {checks.length} checks
-            </span>
-          </div>
-          <span className="font-mono text-[11px] text-slate-400">{(r.elapsed_ms / 1000).toFixed(2)}s engine time</span>
-        </div>
-        <div className="grid gap-2 sm:grid-cols-5">
-          {checks.map((ck) => (
-            <div key={ck.label} className="flex flex-col justify-between rounded-xl border border-slate-100 bg-slate-50/80 px-3 py-2">
-              <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
-                <span className={`h-1.5 w-1.5 rounded-full ${ck.ok ? "bg-emerald-500" : "bg-rose-500"}`} />
-                {ck.label}
-              </div>
-              <div className={`mt-1 font-mono text-[11px] font-semibold ${ck.ok ? "text-slate-900" : "text-rose-600"}`}>{ck.value}</div>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      {/* ---- Three primary KPI cards ---- */}
+      {/* Three KPI cards */}
       <div className="grid gap-3 sm:grid-cols-3">
         <div className="veriflow-card rounded-2xl p-4">
-          <div className="text-[10.5px] font-semibold uppercase tracking-wider text-slate-400">Functions Audited</div>
+          <div className="text-[10.5px] font-semibold uppercase tracking-wider text-slate-400">Functions</div>
           <div className="mt-1.5 font-mono text-xl font-bold text-slate-900">
-            {p?.functions_changed ?? 0} <span className="font-sans text-sm font-medium text-slate-500">optimized</span>
+            {p?.functions_changed ?? 0} <span className="font-sans text-sm font-medium text-slate-500">changed</span>
             <span className="mx-1.5 text-slate-300">·</span>
             {p?.functions_skipped ?? skipped.length} <span className="font-sans text-sm font-medium text-slate-500">skipped</span>
           </div>
           <div className="mt-1 text-[11px] text-slate-500">
-            {p?.measured_count ?? 0} of {p?.functions_changed ?? 0} changed functions timed · {p?.function_total ?? 0} in module
+            {p?.measured_count ?? 0} of {p?.functions_changed ?? 0} measured · {p?.function_total ?? 0} total
           </div>
           <div className="mt-1 text-[11px] text-slate-500">
-            {applied.length} verified, {inconclusive.length} inconclusive, {rejected.length} reverted
+            {applied.length} applied, {inconclusive.length} inconclusive, {rejected.length} reverted
           </div>
         </div>
 
         <div className="veriflow-card rounded-2xl p-4">
-          <div className="text-[10.5px] font-semibold uppercase tracking-wider text-slate-400">Best Verified Speedup</div>
+          <div className="text-[10.5px] font-semibold uppercase tracking-wider text-slate-400">Best Changed Function</div>
           {best ? (
             <>
               <div className="mt-1.5 font-mono text-2xl font-extrabold text-violet-700">{fmtRatio(best.ratio)}</div>
@@ -435,22 +375,22 @@ export function Results({ r }: { r: PipelineResult }) {
             </>
           ) : (
             <>
-              <div className="mt-1.5 font-mono text-xl font-bold text-slate-500">{identical ? "1.00× (unchanged)" : "≈ 1.00×"}</div>
+              <div className="mt-1.5 font-mono text-xl font-bold text-slate-500">{identical ? "unchanged" : "no measurable change"}</div>
               <div className="mt-1 text-[11px] text-slate-500">
-                {identical ? "no safe rewrite beat the original" : "inside measurement noise floor"}
+                {identical ? "no function was rewritten" : "within measurement noise floor"}
               </div>
             </>
           )}
         </div>
 
         <div className="veriflow-card rounded-2xl p-4">
-          <div className="text-[10.5px] font-semibold uppercase tracking-wider text-slate-400">Timing Integrity (A/A)</div>
+          <div className="text-[10.5px] font-semibold uppercase tracking-wider text-slate-400">Benchmark Control (A/A)</div>
           <div
             className={`mt-1.5 font-mono text-xl font-bold ${
               trustworthy == null ? "text-slate-400" : trustworthy ? "text-emerald-600" : "text-rose-600"
             }`}
           >
-            {trustworthy == null ? "n/a" : trustworthy ? "Trustworthy ✓" : "Noisy ⚠"}
+            {trustworthy == null ? "n/a" : trustworthy ? "pass" : "noisy"}
           </div>
           <div className="mt-1 text-[11px] text-slate-500">
             {control != null ? (
@@ -463,34 +403,33 @@ export function Results({ r }: { r: PipelineResult }) {
             )}
           </div>
           <div className="mt-1 text-[11px] text-slate-500">
-            {claimedCount} of {perFn.length} timed functions clear threshold
+            {claimedCount} of {perFn.length} measured functions clear threshold
           </div>
         </div>
       </div>
 
       {r.ai_synthesis?.enabled && (
-        <div className="rounded-2xl border border-purple-200 bg-gradient-to-r from-violet-50/90 to-purple-50/60 px-4 py-3 text-xs shadow-2xs">
+        <div className="rounded-2xl border border-violet-200 bg-violet-50/50 px-4 py-3 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="rounded-full bg-violet-600 px-2.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-white">
-                ✦ CEGIS Synthesis
+                LLM Fallback
               </span>
               <span className="font-mono font-semibold text-slate-800">{r.ai_synthesis.model}</span>
-              <span className="text-slate-500">· mode: {r.ai_synthesis.mode}</span>
             </div>
             <div className="font-mono text-[11px] text-slate-700">
-              {r.ai_synthesis.candidates_tested} sandboxed ·{" "}
+              {r.ai_synthesis.candidates_tested} tested ·{" "}
               <span className="font-semibold text-emerald-700">{r.ai_synthesis.accepted_count} accepted</span> ·{" "}
               <span className="font-semibold text-rose-600">{r.ai_synthesis.rejected_count} reverted</span>
               {r.ai_synthesis.repaired_via_cegis > 0 && (
-                <span className="font-semibold text-violet-700"> · {r.ai_synthesis.repaired_via_cegis} repaired via counterexample</span>
+                <span className="font-semibold text-violet-700"> · {r.ai_synthesis.repaired_via_cegis} repaired</span>
               )}
             </div>
           </div>
           {r.ai_synthesis.note && <div className="mt-1 text-[11px] text-slate-600">{r.ai_synthesis.note}</div>}
           {r.ai_synthesis.error && (
             <div className="mt-1 text-[11px] font-medium text-amber-700">
-              ⚠ AI endpoint unreachable ({r.ai_synthesis.error}) — deterministic compiler optimizations remain verified and intact above.
+              Endpoint unreachable ({r.ai_synthesis.error}) — static optimizations remain applied above.
             </div>
           )}
         </div>
@@ -515,42 +454,46 @@ export function Results({ r }: { r: PipelineResult }) {
       {(r.warnings ?? []).length > 0 && (
         <ul className="space-y-1 rounded-2xl border border-amber-200/80 bg-amber-50/70 px-4 py-2.5 text-xs text-amber-900">
           {(r.warnings ?? []).map((w, i) => (
-            <li key={i}>⚠ {w}</li>
+            <li key={i}>{w}</li>
           ))}
         </ul>
       )}
       {(r.infos ?? []).length > 0 && (
         <ul className="space-y-1 rounded-2xl border border-violet-200/70 bg-violet-50/50 px-4 py-2.5 text-xs text-slate-700">
           {(r.infos ?? []).map((w, i) => (
-            <li key={i}>ℹ {w}</li>
+            <li key={i}>{w}</li>
           ))}
         </ul>
       )}
 
-      {/* Segmented pill navigation */}
+      {/* Segmented Navigation */}
       <div className="flex flex-wrap items-center gap-1 rounded-2xl border border-slate-200/80 bg-slate-100/80 p-1 text-xs">
         {btn("report", "Report")}
-        {btn("overview", "Growth & Curves")}
+        {btn("overview", "Overview & Growth")}
         {btn("transforms", `Transformations (${changes.length})`)}
         {btn("skipped", `Skipped (${skipped.length})`)}
-        {btn("rules", "Rule Library")}
-        {btn("code", "Verified Code & Diff")}
+        {btn("rules", "Rules")}
+        {btn("code", "Code")}
       </div>
 
       {tab === "report" && (
         <section className="space-y-3">
           <ReportTable rows={report} />
           <div className="veriflow-card rounded-2xl px-4 py-3 text-xs text-slate-600">
-            <b className="text-slate-900">Equivalence Contract:</b>{" "}
+            <b className="text-slate-900">Verification:</b>{" "}
             {applied.length === 0
-              ? "no rewrite was kept, so output is byte-for-byte identical to input."
-              : `every kept rewrite passed ≥ ${p?.normal_runs_min ?? "?"} normal runs (strict return, type, argument-mutation, stdout, and globals parity); ` +
+              ? "no rewrite was kept, so output is identical to input."
+              : `every kept rewrite passed ≥ ${p?.normal_runs_min ?? "?"} normal runs (strict return, argument, stdout, and globals equality); ` +
                 `${p?.normal_runs_total ?? 0} normal runs and ${p?.both_raised_total ?? 0} exception-parity runs in total.`}{" "}
-            <span className="text-slate-400">Adversarial differential testing provides strong empirical evidence alongside AST preconditions.</span>
+            {p?.converged != null && (
+              <span className="text-slate-500">
+                Converged: {p.converged ? "yes" : "no"}.
+              </span>
+            )}
           </div>
           {r.program && (
             <div className="veriflow-card rounded-2xl px-4 py-3 text-xs text-slate-600">
-              <b className="text-slate-900">Whole-Program Run (same stdin):</b> {r.program.message}
+              <b className="text-slate-900">Program (same stdin):</b> {r.program.message}
               {r.program.shown && r.program.orig_ms != null && r.program.opt_ms != null
                 ? ` — ${fmtMs(r.program.orig_ms)} → ${fmtMs(r.program.opt_ms)} (median of 5 alternating runs)`
                 : r.program.status === "ok"
@@ -564,8 +507,8 @@ export function Results({ r }: { r: PipelineResult }) {
       {tab === "overview" && (
         <div className="space-y-4">
           <div className="grid gap-4 lg:grid-cols-2">
-            <VariantCard title="Original Baseline" v={r.original} accent="border-rose-200/80" />
-            <VariantCard title={identical ? "Optimized (Unchanged)" : "Verified Optimized"} v={r.optimized} accent="border-violet-200/90" />
+            <VariantCard title="Original" v={r.original} accent="border-rose-200/80" />
+            <VariantCard title={identical ? "Optimized (unchanged)" : "Optimized"} v={r.optimized} accent="border-violet-200/90" />
           </div>
           <div className="grid gap-4 lg:grid-cols-5">
             <div className="lg:col-span-3">
@@ -585,7 +528,7 @@ export function Results({ r }: { r: PipelineResult }) {
                     <th className="px-3 py-2.5">function</th>
                     <th className="px-3 py-2.5">original</th>
                     <th className="px-3 py-2.5">optimized</th>
-                    <th className="px-3 py-2.5">speedup</th>
+                    <th className="px-3 py-2.5">ratio</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -614,10 +557,10 @@ export function Results({ r }: { r: PipelineResult }) {
       {tab === "transforms" && (
         <section className="space-y-2.5">
           <p className="text-xs text-slate-500">
-            A rewrite is shipped only if it compiles, matches the baseline on ≥ 40 normal runs (120+ for CEGIS AI), and passes interleaved A/B timing.
+            A rewrite is kept only if it compiles, matches the baseline on ≥ 40 normal runs, and is not measurably slower.
           </p>
           {changes.length === 0 ? (
-            <div className="veriflow-card rounded-2xl p-6 text-center text-sm text-slate-400">No rewrite rule matched this module.</div>
+            <div className="veriflow-card rounded-2xl p-6 text-center text-sm text-slate-400">No rule matched this code.</div>
           ) : (
             changes.map((c, i) => <ChangeItem key={i} c={c} />)
           )}
@@ -632,7 +575,7 @@ export function Results({ r }: { r: PipelineResult }) {
       {tab === "skipped" && (
         <section className="space-y-2">
           {skipped.length === 0 ? (
-            <div className="veriflow-card rounded-2xl p-6 text-center text-sm text-slate-400">No rule was skipped by precondition gates.</div>
+            <div className="veriflow-card rounded-2xl p-6 text-center text-sm text-slate-400">No rule was skipped.</div>
           ) : (
             skipped.map((x, i) => (
               <div key={i} className="rounded-xl border border-amber-200/80 bg-amber-50/70 px-3.5 py-2.5 text-xs text-amber-950">
@@ -651,12 +594,12 @@ export function Results({ r }: { r: PipelineResult }) {
               <div key={layer} className="mb-4 last:mb-0">
                 <div className="mb-1.5 text-[10.5px] font-bold uppercase tracking-wider text-violet-700">
                   {layer === "algorithm"
-                    ? "Algorithmic & Interprocedural Passes"
+                    ? "Algorithmic & Interprocedural"
                     : layer === "idiom"
-                    ? "Idiom, Loop Fusion & C-Pushdown Passes"
+                    ? "Idiom, Loop Fusion & C-Pushdown"
                     : layer === "synthesis"
-                    ? "Neuro-Symbolic AI Synthesis (Opt-In CEGIS Referee)"
-                    : "Advisory Checks (Never Auto-Applied)"}
+                    ? "Optional External LLM Fallback"
+                    : "Advisory (Never Auto-Applied)"}
                 </div>
                 {(r.rules ?? [])
                   .filter((x) => x.layer === layer)
@@ -668,7 +611,7 @@ export function Results({ r }: { r: PipelineResult }) {
           </div>
           <div className="veriflow-card rounded-2xl p-4">
             <h4 className="mb-2 text-xs font-bold uppercase tracking-wider text-slate-500">
-              Verification Size Policy (Integer Inputs by Static Class)
+              Verification Size Policy
             </h4>
             <table className="w-full text-left text-xs">
               <tbody>
@@ -682,7 +625,7 @@ export function Results({ r }: { r: PipelineResult }) {
             </table>
           </div>
           <div className="rounded-2xl border border-amber-200/80 bg-amber-50/60 p-4">
-            <h4 className="mb-2 text-xs font-bold uppercase tracking-wider text-amber-800">Known Scope Boundaries</h4>
+            <h4 className="mb-2 text-xs font-bold uppercase tracking-wider text-amber-800">Known Gaps</h4>
             <ul className="list-disc space-y-1 pl-5 text-xs text-amber-950/80">
               {(r.known_gaps ?? []).map((g, i) => (
                 <li key={i}>{g}</li>
@@ -698,8 +641,8 @@ export function Results({ r }: { r: PipelineResult }) {
             <div className="flex rounded-xl border border-slate-200 bg-slate-100/80 p-0.5 text-xs">
               {(
                 [
-                  ["diff", "Unified Diff"],
-                  ["pure", "Optimized Python"],
+                  ["diff", "Diff"],
+                  ["pure", "Optimized Code"],
                   ...(r.contest_template ? [["template", "Contest Scaffold"] as const] : []),
                 ] as const
               ).map(([k, label]) => (
@@ -718,13 +661,13 @@ export function Results({ r }: { r: PipelineResult }) {
               onClick={copy}
               className="rounded-full border border-violet-200 bg-violet-50 px-3.5 py-1 text-xs font-semibold text-violet-700 transition hover:bg-violet-100"
             >
-              {copied ? "Copied ✓" : "Copy Python"}
+              {copied ? "Copied" : "Copy"}
             </button>
           </div>
           {codeTab === "diff" ? (
             identical ? (
               <div className="veriflow-card rounded-2xl p-6 text-center text-sm text-slate-500">
-                The optimized code is byte-identical to the input — no diff to display.
+                The optimized code is identical to the input — no diff.
               </div>
             ) : (
               <DiffView before={r.original?.code ?? ""} after={r.optimized?.code ?? ""} />
