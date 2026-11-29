@@ -2019,7 +2019,7 @@ def extract_param_alphabets(fn):
             if isinstance(v, ast.Name) and v.id in seq_owner and tgt not in seq_owner:
                 seq_owner[tgt] = seq_owner[v.id]
             elif isinstance(v, ast.Subscript) and isinstance(v.value, ast.Name) and v.value.id in seq_owner and not isinstance(v.slice, ast.Slice):
-                elem_owner[tgt] = seq_owner[v.id]
+                elem_owner[tgt] = seq_owner[v.value.id]
             elif isinstance(v, ast.Dict):
                 dc = []
                 for k, val in zip(v.keys, v.values):

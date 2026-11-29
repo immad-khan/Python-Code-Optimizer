@@ -58,14 +58,14 @@ export interface Variant {
   code: string;
   static: StaticResult;
   run: RunResult;
-  bench?: BenchResult; // optional: the engine may legitimately omit it
+  bench?: BenchResult;
 }
 
 export interface ChangeVerification {
   method: string;
   inputs: number;
-  valid: number; // BOTH versions returned normally and are strictly equal
-  exception_parity: number; // both raised the same exception type
+  valid: number;
+  exception_parity: number;
   capped?: boolean;
   budget_hit?: boolean;
 }
@@ -76,6 +76,12 @@ export interface ChangeAB {
   n: number;
 }
 
+export interface ChangeNeural {
+  pred_ratio: number;
+  win_prob: number;
+  beam_score: number;
+}
+
 export type ChangeStatus = "applied" | "rejected" | "pending" | "suggested" | "skipped" | "inconclusive";
 
 export interface Change {
@@ -84,12 +90,13 @@ export interface Change {
   function: string | null;
   before: string;
   after: string;
-  kind: "complexity" | "constant" | "advice" | "synthesis";
+  kind: "complexity" | "constant" | "advice";
   status: ChangeStatus;
   message: string;
   rule?: string | null;
   verification?: ChangeVerification | null;
   ab?: ChangeAB | null;
+  neural?: ChangeNeural | null;
   portable?: boolean;
   portable_note?: string | null;
 }
@@ -100,9 +107,9 @@ export interface PerFunction {
   n: number;
   orig_ms: number;
   opt_ms: number;
-  ratio: number; // median of per-round orig/opt ratios (>1 means faster)
-  spread: number; // max(MAD, A/A deviation, 0.03)
-  aa: number; // A/A control ratio (1.0 = unbiased)
+  ratio: number;
+  spread: number;
+  aa: number;
   verdict: string;
   claimed: boolean;
 }
@@ -131,7 +138,7 @@ export interface VerificationSummary {
 
 export interface RuleInfo {
   id: string;
-  layer: "algorithm" | "idiom" | "advisory" | "synthesis";
+  layer: "algorithm" | "idiom" | "advisory";
   name: string;
   desc: string;
   fired: boolean;
@@ -161,8 +168,8 @@ export interface Protocol {
   function_total: number;
   stdin_hint?: string | null;
   best_function: PerFunction | null;
-  control_pct: number | null; // max |A/A ratio - 1| over measured functions
-  benchmark_trustworthy: boolean | null; // == control_pct <= 0.05 (null: nothing was timed)
+  control_pct: number | null;
+  benchmark_trustworthy: boolean | null;
   trust_reason: string;
   normal_runs_min: number | null;
   normal_runs_total: number;
@@ -175,6 +182,20 @@ export interface Protocol {
   verification_scope?: string;
   consistency: Record<string, string>;
   has_run_error: boolean;
+}
+
+export interface NeuralModelSummary {
+  architecture: string;
+  parameters: number;
+  feature_dim: number;
+  beam_width: number;
+  candidates_scored: number;
+  states_explored: number;
+  branch_splits: number;
+  held_out_r2: number;
+  held_out_spearman: number;
+  held_out_ranking_acc: number;
+  held_out_auroc: number;
 }
 
 export interface PipelineResult {
@@ -212,32 +233,8 @@ export interface PipelineResult {
   stdin_hint?: string | null;
   program?: { status: string; message: string; orig_ms: number | null; opt_ms: number | null; ratio?: number | null; shown: boolean } | null;
   contest_template?: string | null;
-  ai_synthesis?: AISynthesisSummary | null;
+  neural_model?: NeuralModelSummary | null;
   elapsed_ms: number;
-}
-
-export interface AIConfig {
-  enabled: boolean;
-  provider: "ollama" | "openrouter" | "groq" | "openai" | "custom";
-  baseUrl: string;
-  model: string;
-  apiKey: string;
-  mode: "smart" | "always";
-  maxRounds: number;
-}
-
-export interface AISynthesisSummary {
-  enabled: boolean;
-  model: string;
-  mode: "smart" | "always";
-  tasks_considered: number;
-  rounds_used: number;
-  candidates_tested: number;
-  accepted_count: number;
-  rejected_count: number;
-  repaired_via_cegis: number;
-  note?: string;
-  error?: string;
 }
 
 export interface ProgressEvent {
@@ -262,4 +259,4 @@ export type WorkerOut =
 
 export type WorkerIn =
   | { type: "init" }
-  | { type: "analyze"; id: number; code: string; hints?: string; stdin?: string; ai?: AIConfig };
+  | { type: "analyze"; id: number; code: string; hints?: string; stdin?: string };

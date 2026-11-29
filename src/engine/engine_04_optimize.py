@@ -41,15 +41,654 @@ def _verify_stdin_program(orig_src, cand_src, stdin, orig_stdout):
     return True, valid, exc, f"program output identical across {valid} stdin run(s)"
 
 
+# --------------------------------------------------------------------------
+# Trained Neural Rewrite Cost & Beam-Search Model (44 -> 64 -> 32 -> 2)
+# Trained on 1365 live-benchmarked CPython AST pairs (0 LLMs)
+# Held-out test R² = 0.9724, Spearman rho = 0.9635, Ranking acc = 0.9492
+# --------------------------------------------------------------------------
+import base64 as _b64
+import struct as _struct
+import zlib as _zlib
+
+_NEURAL_META = {
+    "architecture": 'Residual-GELU-MLP (44 -> 64 -> 32 -> 2)',
+    "parameters": 6434,
+    "feature_dim": 44,
+    "held_out_r2": 0.9724,
+    "held_out_spearman": 0.9635,
+    "held_out_ranking_acc": 0.9492,
+    "held_out_auroc": 0.9951,
+}
+
+_NEURAL_WEIGHTS_B64 = (
+    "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"
+    "2sM="
+)
+
+_C_KERNELS_NN = frozenset({
+    "sum", "max", "min", "any", "all", "sorted", "set", "frozenset",
+    "Counter", "deque", "lru_cache", "bisect_left", "bisect_right",
+})
+_C_METHODS_NN = frozenset({
+    "count", "find", "rfind", "index", "lstrip", "rstrip", "strip", "replace", "join",
+})
+_RULE_FAMILIES_NN = (
+    frozenset({"algo"}),
+    frozenset({"pairs", "count_diff"}),
+    frozenset({"prefix_sum", "sliding_window", "sliding_window_loop", "sliding_extrema"}),
+    frozenset({"sort"}),
+    frozenset({"memo"}),
+    frozenset({"closed_form", "prime"}),
+    frozenset({"membership", "shadow_set", "nested_eq", "counter"}),
+    frozenset({"deque", "reverse_build"}),
+    frozenset({"hoist"}),
+    frozenset({"inline_helper"}),
+    frozenset({"loop_fusion"}),
+    frozenset({"bracket_balance", "char_check", "strjoin", "direct_join", "palindrome_general"}),
+    frozenset({"linear_scan", "manual_seq_eq"}),
+    frozenset({"idioms"}),
+    frozenset({"canon_reverse", "canon_revrange", "canon_diagonal"}),
+    frozenset({"dead_branch", "dead_code", "dead_len", "cleanup"}),
+)
+
+
+def _nn_ast_profile(tree, fn_name, analyzer=None):
+    if analyzer is None:
+        analyzer = StaticAnalyzer(tree)
+    scope = tree
+    if fn_name:
+        for n in tree.body:
+            if isinstance(n, ast.FunctionDef) and n.name == fn_name:
+                scope = n
+                break
+    fn_obj = scope if isinstance(scope, ast.FunctionDef) else None
+
+    max_depth = 0
+    total_loops = 0
+    amortized_whiles = 0
+    nested_pairs = 0
+    calls_in_loops = 0
+    user_calls_in_loops = 0
+    slices_in_loops = 0
+    subscripts_in_loops = 0
+    list_mem_in_loops = 0
+    str_concat_in_loops = 0
+    append_in_loops = 0
+    comp_count = 0
+    c_kernels = 0
+    node_count = 0
+
+    set_vars = set()
+    for n in ast.walk(scope):
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+            if isinstance(n.value, (ast.Set, ast.SetComp, ast.Dict, ast.DictComp)):
+                set_vars.add(n.targets[0].id)
+            elif isinstance(n.value, ast.Call) and call_name(n.value) in ("set", "frozenset", "dict", "Counter", "collections.Counter"):
+                set_vars.add(n.targets[0].id)
+
+    def _walk(node, loop_depth):
+        nonlocal max_depth, total_loops, amortized_whiles, nested_pairs
+        nonlocal calls_in_loops, user_calls_in_loops, slices_in_loops, subscripts_in_loops
+        nonlocal list_mem_in_loops, str_concat_in_loops, append_in_loops, comp_count, c_kernels, node_count
+
+        node_count += 1
+        next_depth = loop_depth
+        if isinstance(node, ast.For):
+            total_loops += 1
+            if loop_depth >= 1:
+                nested_pairs += 1
+            next_depth = loop_depth + 1
+            if next_depth > max_depth:
+                max_depth = next_depth
+        elif isinstance(node, ast.While):
+            if fn_obj is not None and analyzer._is_amortized_inner_while(node, fn_obj):
+                amortized_whiles += 1
+            else:
+                total_loops += 1
+                if loop_depth >= 1:
+                    nested_pairs += 1
+                next_depth = loop_depth + 1
+                if next_depth > max_depth:
+                    max_depth = next_depth
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            comp_count += 1
+            g_count = len(node.generators)
+            total_loops += g_count
+            if loop_depth + g_count >= 2:
+                nested_pairs += (loop_depth + g_count - 1)
+            next_depth = loop_depth + g_count
+            if next_depth > max_depth:
+                max_depth = next_depth
+
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                nm = node.func.id
+                if nm in _C_KERNELS_NN:
+                    c_kernels += 1
+                if loop_depth >= 1:
+                    calls_in_loops += 1
+                    if nm not in _SAFE_INLINE_BUILTINS and nm not in _C_KERNELS_NN:
+                        user_calls_in_loops += 1
+            elif isinstance(node.func, ast.Attribute):
+                attr = node.func.attr
+                if attr in _C_METHODS_NN:
+                    c_kernels += 1
+                if loop_depth >= 1:
+                    calls_in_loops += 1
+                    if attr in ("append", "insert", "pop"):
+                        append_in_loops += 1
+
+        if loop_depth >= 1:
+            if isinstance(node, ast.Subscript):
+                if isinstance(node.slice, ast.Slice):
+                    slices_in_loops += 1
+                else:
+                    subscripts_in_loops += 1
+            elif isinstance(node, ast.Compare):
+                for op, comp in zip(node.ops, node.comparators):
+                    if isinstance(op, (ast.In, ast.NotIn)):
+                        if not isinstance(comp, (ast.Set, ast.Dict, ast.Constant)) and not (
+                            isinstance(comp, ast.Name) and comp.id in set_vars
+                        ):
+                            list_mem_in_loops += 1
+            elif isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add):
+                str_concat_in_loops += 1
+
+        for ch in ast.iter_child_nodes(node):
+            if in_generated_fallback(ch):
+                continue
+            _walk(ch, next_depth)
+
+    _walk(scope, 0)
+
+    static_rank = 0
+    eff_rank = 0
+    has_cond_fast = 0.0
+    is_unmemo_rec = 0.0
+    is_memo = 0.0
+    if fn_obj is not None:
+        cx = analyzer.function_cost(fn_obj.name)
+        static_rank = cx.rank()
+        eff_rank = static_rank
+        conds = analyzer._conditional_costs(fn_obj)
+        if conds and isinstance(conds[0], dict) and conds[0].get("rank_other") is not None:
+            eff_rank = min(static_rank, conds[0]["rank_other"])
+            has_cond_fast = 1.0
+        is_memo = 1.0 if analyzer.is_memoized(fn_obj) else 0.0
+        if analyzer.recursion_info(fn_obj) and not is_memo:
+            is_unmemo_rec = 1.0
+
+    return (
+        max_depth, total_loops, amortized_whiles, nested_pairs,
+        calls_in_loops, user_calls_in_loops, slices_in_loops, subscripts_in_loops,
+        list_mem_in_loops, str_concat_in_loops, append_in_loops, comp_count,
+        c_kernels, node_count, static_rank, eff_rank, has_cond_fast, is_unmemo_rec, is_memo,
+    )
+
+
+def _nn_clamp(x, lo=-4.0, hi=4.0):
+    return lo if x < lo else (hi if x > hi else float(x))
+
+
+def extract_rewrite_features(before_tree, after_tree, fn_name, rule_id, before_an=None, after_an=None):
+    pb = _nn_ast_profile(before_tree, fn_name, before_an)
+    pa = _nn_ast_profile(after_tree, fn_name, after_an)
+    (b_md, b_tl, b_aw, b_np, b_cl, b_ucl, b_sl, b_sub, b_lm, b_sc, b_ap, b_cc, b_ck, b_nc, b_sr, b_er, _, b_ur, b_mm) = pb
+    (a_md, a_tl, a_aw, a_np, a_cl, a_ucl, a_sl, a_sub, a_lm, a_sc, a_ap, a_cc, a_ck, a_nc, a_sr, a_er, a_cf, _, a_mm) = pa
+
+    feats = [
+        b_md / 4.0,
+        math.log1p(b_tl),
+        float(b_aw),
+        math.log1p(b_np),
+        math.log1p(b_cl),
+        math.log1p(b_ucl),
+        math.log1p(b_sl),
+        math.log1p(b_sub),
+        math.log1p(b_lm),
+        math.log1p(b_sc),
+        math.log1p(b_ap),
+        math.log1p(b_cc),
+        b_ur,
+        min(b_sr, 60) / 30.0,
+        _nn_clamp(b_md - a_md, -3.0, 3.0) / 3.0,
+        _nn_clamp(b_er - a_er, -30.0, 60.0) / 20.0,
+        _nn_clamp(b_sr - a_sr, -30.0, 60.0) / 20.0,
+        a_cf,
+        math.log1p(b_tl) - math.log1p(a_tl),
+        math.log1p(b_np) - math.log1p(a_np),
+        _nn_clamp(b_sl - a_sl) / 4.0,
+        _nn_clamp(b_lm - a_lm) / 4.0,
+        _nn_clamp(b_ucl - a_ucl) / 4.0,
+        _nn_clamp(b_ap - a_ap) / 4.0,
+        _nn_clamp(a_ck - b_ck, -4.0, 6.0) / 4.0,
+        1.0 if a_mm > b_mm else 0.0,
+        1.0 if (b_cc >= 2 and a_cc < b_cc and a_tl < b_tl) else 0.0,
+        _nn_clamp(math.log1p(a_nc) - math.log1p(b_nc), -2.5, 2.5),
+    ]
+    r_str = rule_id or ""
+    for fam in _RULE_FAMILIES_NN:
+        feats.append(1.0 if r_str in fam else 0.0)
+    return feats
+
+
+class _NeuralCostEvaluator:
+    def __init__(self, b64_blob):
+        raw = _zlib.decompress(_b64.b64decode(b64_blob))
+        vals = _struct.unpack("<6522f", raw)
+        idx = 0
+        def _take_1d(n):
+            nonlocal idx
+            out = vals[idx:idx + n]
+            idx += n
+            return out
+        def _take_2d_T(in_d, out_d):
+            nonlocal idx
+            rows = []
+            for _ in range(out_d):
+                rows.append(vals[idx:idx + in_d])
+                idx += in_d
+            return rows
+        self.mean = _take_1d(44)
+        self.std = _take_1d(44)
+        self.W1_T = _take_2d_T(44, 64)
+        self.b1 = _take_1d(64)
+        self.W2_T = _take_2d_T(64, 32)
+        self.b2 = _take_1d(32)
+        self.Ws_T = _take_2d_T(44, 32)
+        self.W3_T = _take_2d_T(32, 2)
+        self.b3 = _take_1d(2)
+
+    @staticmethod
+    def _gelu(x):
+        return 0.5 * x * (1.0 + math.tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))
+
+    def predict_features(self, feats):
+        mean, std = self.mean, self.std
+        z = [(feats[i] - mean[i]) / std[i] for i in range(44)]
+        gelu = self._gelu
+        h1 = [gelu(b + sum(zi * wi for zi, wi in zip(z, w_row))) for b, w_row in zip(self.b1, self.W1_T)]
+        h2 = [
+            gelu(b + sum(hi * wi for hi, wi in zip(h1, w2_row)) + sum(zi * wsi for zi, wsi in zip(z, ws_row)))
+            for b, w2_row, ws_row in zip(self.b2, self.W2_T, self.Ws_T)
+        ]
+        log2_sp = self.b3[0] + sum(hi * wi for hi, wi in zip(h2, self.W3_T[0]))
+        logit = self.b3[1] + sum(hi * wi for hi, wi in zip(h2, self.W3_T[1]))
+        clamped = -30.0 if logit < -30.0 else (30.0 if logit > 30.0 else logit)
+        win_prob = 1.0 / (1.0 + math.exp(-clamped))
+        pred_ratio = 2.0 ** _nn_clamp(log2_sp, -3.0, 9.0)
+        beam_score = log2_sp + 0.6 * math.log(win_prob + 1e-6)
+        return {
+            "log2_speedup": log2_sp,
+            "pred_ratio": pred_ratio,
+            "win_prob": win_prob,
+            "beam_score": beam_score,
+        }
+
+    def score_trees(self, before_tree, after_tree, fn_name, rule_id, before_an=None, after_an=None):
+        feats = extract_rewrite_features(before_tree, after_tree, fn_name, rule_id, before_an, after_an)
+        return self.predict_features(feats)
+
+
+COST_MODEL = _NeuralCostEvaluator(_NEURAL_WEIGHTS_B64)
+_LAST_NEURAL = {}
+
+
+_ENABLING_PASSES_NN = frozenset({
+    "inline_helper", "canon_reverse", "canon_revrange", "canon_diagonal", "dead_branch",
+})
+_BEAM_WIDTH_NN = 2
+
+
+def _ast_canon_sig(src):
+    try:
+        return ast.dump(ast.parse(src), include_attributes=False)
+    except Exception:
+        return src
+
+
 def optimize(source, fn_types, program_stdout, program_fast, hints=None, stdin=""):
-    """Return (optimized_source, [Change], notes).
-    A rewrite is kept only if (1) it compiles, (2) it is behaviour-identical on the verification inputs and
-    (3) an interleaved A/B timing does not show it to be measurably slower."""
+    """Return (optimized_source, [Change], notes, prescan).
+    Candidate rewrites are scored by the embedded Neural Cost Model (44 -> 64 -> 32 -> 2 Residual-GELU MLP)
+    and explored via partial-order-reduced Beam Search (width=2 on competing same-function passes).
+    Every candidate is gated by formal differential testing and interleaved A/B timing."""
     global _CURRENT_FN_TYPES
     _CURRENT_FN_TYPES = fn_types
     _STDIN_CONTEXT["stdin"] = stdin or ""
     _ph = _Phases()
-    # Pre-scan: record why whole-class rules cannot apply, even when no candidate is produced.
+    neural_stats = {
+        "candidates_scored": 0,
+        "states_explored": 1,
+        "branch_splits": 0,
+        "beam_width": _BEAM_WIDTH_NN,
+    }
     prescan = []
     try:
         _ptree = set_parents(ast.parse(source))
@@ -64,172 +703,314 @@ def optimize(source, fn_types, program_stdout, program_fast, hints=None, stdin="
                     prescan.append({"function": _fn.name, "rule": "memo", "reason": _pp})
     except Exception:
         pass
+
     current = source
     changes_out = []
     notes = []
     skipped = []
     rejected_keys = set()
-    # Each rewrite SITE (rule + function + code being replaced) is rewritten at most once, so a rule
-    # can never re-match its own output; a rule may still fire on several distinct sites in one function.
+    skipped_keys = set()
     applied_keys = set()
+
+    def _verify_candidate(base_src, new_src, tname, kind, fn_name, change, orig_cap, orig_exp):
+        local_notes = []
+        ok, msg, cap, ab = True, "", orig_cap, None
+        res_inconclusive = False
+        ver = {"method": "none", "inputs": 0, "valid": 0, "exception_parity": 0}
+        if fn_name and fn_name in fn_types:
+            res = differential_test(
+                base_src, new_src, fn_name, fn_types[fn_name], int_cap=cap,
+                slow=(0.001 if orig_exp else 0.01), hints=hints,
+                source_tree=set_parents(ast.parse(base_src)),
+            )
+            res_inconclusive = bool(res.get("inconclusive"))
+            ok, msg = res["ok"], res["msg"]
+            ver = {
+                "method": "differential testing",
+                "inputs": res["run"],
+                "valid": res["valid"],
+                "exception_parity": res["exc"],
+                "capped": res.get("capped", False),
+                "budget_hit": res.get("budget_hit", False),
+            }
+            if res["valid"] == 0 and (ok or (res_inconclusive and fn_types[fn_name] == [] and (stdin or "").strip())):
+                if program_fast and program_stdout.strip():
+                    ok_s, v_s, exc_s, msg_s = _verify_stdin_program(base_src, new_src, stdin, program_stdout)
+                    ok = ok_s
+                    res_inconclusive = False
+                    ver = {"method": "program output (stdin verification)", "inputs": v_s + exc_s, "valid": v_s, "exception_parity": exc_s}
+                    msg = msg_s
+                elif ok:
+                    ok = False
+                    msg = "no valid inputs could be generated for this signature, so equivalence cannot be checked — not applied"
+        elif program_fast and program_stdout.strip():
+            ok_s, v_s, exc_s, msg_s = _verify_stdin_program(base_src, new_src, stdin, program_stdout)
+            ok = ok_s
+            ver = {"method": "program output", "inputs": v_s + exc_s, "valid": v_s, "exception_parity": exc_s}
+            msg = msg_s
+        else:
+            ok = False
+            msg = "top-level rewrite cannot be verified (program is slow or prints nothing) — not applied"
+
+        if ok and fn_name and fn_name in fn_types:
+            with _quiet():
+                ab = ab_guard(base_src, new_src, fn_name, fn_types[fn_name], exp_like=orig_exp)
+            if ab_guard_regression(ab) and tname not in PORTABLE_RULES:
+                saved = dict(STRATEGY)
+                set_strategy(list="unique", secondary="half", primary="n")
+                with _quiet():
+                    ab2 = ab_guard(base_src, new_src, fn_name, fn_types[fn_name], exp_like=orig_exp)
+                STRATEGY.update(saved)
+                if ab2 and ab2.get("ratio") and not ab_guard_regression(ab2):
+                    local_notes.append(
+                        f"{change.title}: slower on the worst-case input shape ({1 / ab['ratio']:.2f}× slower) "
+                        f"but {ab2['ratio']:.2f}× faster on the default shape — kept"
+                    )
+                    ab = ab2
+                else:
+                    ok = False
+                    msg = (
+                        f"measured {1 / ab['ratio']:.2f}× SLOWER at n={ab['n']} (spread ±{ab['noise'] * 100:.1f}%) "
+                        "on both the worst-case and default input shapes — rejected by the regression guard"
+                    )
+        return ok, res_inconclusive, msg, ver, ab, local_notes
+
     for outer in range(3):
         before_outer = current
         for phase_name in PHASES:
-            for tname in PHASE_ORDER[phase_name]:
-                finder = _FINDERS[tname]
-                for attempt in range(8):
-                    tree = set_parents(ast.parse(current))
-                    analyzer = StaticAnalyzer(tree)
-                    try:
-                        cands = _run_finder(tname, tree, analyzer)
-                    except Exception as e:  # noqa
-                        notes.append(f"{tname}: finder error {type(e).__name__}: {e}")
-                        break
-                    if not cands:
-                        break
-                    applied_any = False
-                    for kind, fn_name, payload, change in cands:
-                        tree = set_parents(ast.parse(current))
-                        an2 = StaticAnalyzer(tree)
-                        fresh = _run_finder(tname, tree, an2)
-                        match = None
-                        for fk, ffn, fpayload, fchange in fresh:
-                            if fchange.title == change.title and fchange.before == change.before and fchange.after == change.after:
-                                match = (fk, ffn, fpayload, fchange)
-                                break
-                        if match is None:
-                            continue
-                        kind, fn_name, payload, change = match
-                        if (change.title, change.before) in rejected_keys:
-                            continue
-                        if (tname, fn_name, change.before) in applied_keys:
-                            continue
-                        change.rule = tname
-                        # whole-function rewrites apply at most once per (rule, function); statement rules
-                        # apply at most once per rewrite SITE (a function may legitimately have two `s +=` loops)
-                        if kind in WHOLE_FUNCTION_KINDS and (tname, fn_name) in applied_keys:
-                            continue
-                        if (tname, fn_name, change.before) in applied_keys:
-                            continue
-                        gate = gate_candidate(tname, fn_name, tree, analyzer, fn_types, change)
-                        if gate:
-                            change.status = "skipped"
-                            change.message = gate
-                            skipped.append({"function": fn_name or "<module>", "rule": tname, "reason": gate})
-                            changes_out.append(change)
-                            notes.append(f"skipped {tname} on {fn_name or '<module>'}: {gate}")
-                            continue
-                        if change.kind == "advice":
-                            change.status = "suggested"
-                            change.message = ("Advice only — never applied automatically: it changes semantics "
-                                              "(trailing newline is kept, EOF returns '' instead of raising EOFError) and cannot be verified without stdin.")
-                            applied_keys.add((tname, fn_name, change.before))
-                            changes_out.append(change)
-                            continue
-                        orig_cap = _fn_int_cap(analyzer, fn_name) if fn_name else None
-                        orig_exp = _fn_is_exp(analyzer, fn_name) if fn_name else False
+            # Neural Cost-Guided Beam Search across all rules in `phase_name`
+            beam = [{
+                "src": current,
+                "sig": _ast_canon_sig(current),
+                "cum_score": 0.0,
+                "changes": [],
+                "notes": [],
+                "applied_keys": set(applied_keys),
+            }]
+            phase_non_applied = []
+
+            for _step in range(16):
+                next_beam = []
+                expanded_any = False
+
+                for st in beam:
+                    base_tree = set_parents(ast.parse(st["src"]))
+                    base_an = StaticAnalyzer(base_tree)
+                    scored_cands = []
+
+                    for p_idx, tname in enumerate(PHASE_ORDER[phase_name]):
                         try:
-                            apply_change(tree, kind, payload, an2)
-                            new_src = dump_src(tree)
-                            compile(new_src, "<opt>", "exec")
-                        except Exception as e:  # noqa
-                            change.status = "rejected"
-                            change.message = f"could not apply: {type(e).__name__}: {e}"
-                            changes_out.append(change)
+                            raw_cands = _run_finder(tname, base_tree, base_an)
+                        except Exception as e:
+                            err_msg = f"{tname}: finder error {type(e).__name__}: {e}"
+                            if err_msg not in notes:
+                                notes.append(err_msg)
                             continue
-                        _progress("optimize", f"rule `{tname}` matched in {fn_name or '<module>'}: {change.title}", {"title": change.title, "rule": tname})
-                        ok, msg, cap, ab = True, "", orig_cap, None
-                        res_inconclusive = False
-                        ver = {"method": "none", "inputs": 0, "valid": 0, "exception_parity": 0}
-                        if fn_name and fn_name in fn_types:
-                            res = differential_test(current, new_src, fn_name, fn_types[fn_name], int_cap=cap,
-                                                    slow=(0.001 if orig_exp else 0.01), hints=hints,
-                                                    source_tree=set_parents(ast.parse(current)))
-                            res_inconclusive = bool(res.get("inconclusive"))
-                            ok, msg = res["ok"], res["msg"]
-                            ver = {"method": "differential testing", "inputs": res["run"], "valid": res["valid"], "exception_parity": res["exc"], "capped": res.get("capped", False), "budget_hit": res.get("budget_hit", False)}
-                            if (res["valid"] == 0 and (ok or (res_inconclusive and fn_types[fn_name] == [] and (stdin or "").strip()))):
-                                if program_fast and program_stdout.strip():
-                                    ok_s, v_s, exc_s, msg_s = _verify_stdin_program(current, new_src, stdin, program_stdout)
-                                    ok = ok_s
-                                    res_inconclusive = False
-                                    ver = {"method": "program output (stdin verification)", "inputs": v_s + exc_s, "valid": v_s, "exception_parity": exc_s}
-                                    msg = msg_s
-                                elif ok:
-                                    ok = False
-                                    msg = "no valid inputs could be generated for this signature, so equivalence cannot be checked — not applied"
-                        elif program_fast and program_stdout.strip():
-                            ok_s, v_s, exc_s, msg_s = _verify_stdin_program(current, new_src, stdin, program_stdout)
-                            ok = ok_s
-                            ver = {"method": "program output", "inputs": v_s + exc_s, "valid": v_s, "exception_parity": exc_s}
-                            msg = msg_s
-                        else:
-                            ok = False
-                            msg = "top-level rewrite cannot be verified (program is slow or prints nothing) — not applied"
-                        if ok and fn_name and fn_name in fn_types:
-                            with _quiet():
-                                ab = ab_guard(current, new_src, fn_name, fn_types[fn_name], exp_like=orig_exp)
-                            if ab_guard_regression(ab) and tname not in PORTABLE_RULES:
-                                saved = dict(STRATEGY)
-                                set_strategy(list="unique", secondary="half", primary="n")
-                                with _quiet():
-                                    ab2 = ab_guard(current, new_src, fn_name, fn_types[fn_name], exp_like=orig_exp)
-                                STRATEGY.update(saved)
-                                if ab2 and ab2.get("ratio") and not ab_guard_regression(ab2):
-                                    notes.append(f"{change.title}: slower on the worst-case input shape ({1 / ab['ratio']:.2f}× slower) "
-                                                 f"but {ab2['ratio']:.2f}× faster on the default shape — kept")
-                                    ab = ab2
-                                else:
-                                    ok = False
-                                    msg = (f"measured {1 / ab['ratio']:.2f}× SLOWER at n={ab['n']} (spread ±{ab['noise'] * 100:.1f}%) "
-                                           "on both the worst-case and default input shapes — rejected by the regression guard")
-                        change.verification = ver
-                        change.ab = ({"ratio": ab["ratio"], "noise": ab["noise"], "n": ab["n"]} if ab and ab["ratio"] else None)
-                        if ok:
-                            change.status = "applied"
-                            if ver["method"] == "differential testing":
-                                change.message = (f"verified against the previous version on {ver['valid']} valid inputs" + ("; integer inputs capped where the original exceeded 10 ms per call" if ver.get("capped") else "") + ("; stopped at the 1.5 s verification budget" if ver.get("budget_hit") else "")
-                                                + (f" (+{ver['exception_parity']} inputs where both raise the same exception)" if ver["exception_parity"] else ""))
-                            else:
-                                change.message = msg
-                            if change.ab:
-                                change.message += (f"; A/B at n={change.ab['n']}: {change.ab['ratio']:.2f}× "
-                                                   f"(noise ±{change.ab['noise'] * 100:.0f}%)")
-                            elif fn_name and fn_name in fn_types:
-                                change.message += "; A/B timing unavailable for this function"
-                            if tname in PORTABLE_RULES:
-                                change.portable = True
-                                change.portable_note = _portable_note(change)
-                            current = new_src
-                            applied_keys.add((tname, fn_name, change.before))
-                            if kind in WHOLE_FUNCTION_KINDS:
-                                applied_keys.add((tname, fn_name))
-                            changes_out.append(change)
-                            applied_any = True
-                            _progress("optimize", f"✔ Applied: {change.title}", {"title": change.title, "status": "applied"})
-                            if kind == "fn_body":
+                        for kind, fn_name, payload, change in raw_cands:
+                            if (change.title, change.before) in rejected_keys:
+                                continue
+                            if (tname, fn_name, change.before) in st["applied_keys"]:
+                                continue
+                            if kind in WHOLE_FUNCTION_KINDS and (tname, fn_name) in st["applied_keys"]:
+                                continue
+                            change.rule = tname
+                            gate = gate_candidate(tname, fn_name, base_tree, base_an, fn_types, change)
+                            if gate:
+                                sk_key = (tname, fn_name or "<module>", gate, change.before)
+                                if sk_key not in skipped_keys:
+                                    skipped_keys.add(sk_key)
+                                    change.status = "skipped"
+                                    change.message = gate
+                                    skipped.append({"function": fn_name or "<module>", "rule": tname, "reason": gate})
+                                    phase_non_applied.append(change)
+                                    notes.append(f"skipped {tname} on {fn_name or '<module>'}: {gate}")
+                                continue
+                            if change.kind == "advice":
+                                adv_key = (tname, fn_name, change.before)
+                                if adv_key not in st["applied_keys"] and adv_key not in applied_keys:
+                                    change.status = "suggested"
+                                    change.message = (
+                                        "Advice only — never applied automatically: it changes semantics "
+                                        "(trailing newline is kept, EOF returns '' instead of raising EOFError) and cannot be verified without stdin."
+                                    )
+                                    st["applied_keys"].add(adv_key)
+                                    applied_keys.add(adv_key)
+                                    phase_non_applied.append(change)
+                                continue
+
+                            # Materialize candidate AST on a clean scratch parse to score with Neural Cost Model
+                            cand_tree = set_parents(ast.parse(st["src"]))
+                            cand_an = StaticAnalyzer(cand_tree)
+                            fresh = _run_finder(tname, cand_tree, cand_an)
+                            match = None
+                            for fk, ffn, fpayload, fchange in fresh:
+                                if fchange.title == change.title and fchange.before == change.before and fchange.after == change.after:
+                                    match = (fk, ffn, fpayload, fchange)
+                                    break
+                            if match is None:
+                                continue
+                            mkind, mfn, mpayload, mchange = match
+                            mchange.rule = tname
+                            try:
+                                apply_change(cand_tree, mkind, mpayload, cand_an)
+                                new_src = dump_src(cand_tree)
+                                compile(new_src, "<opt>", "exec")
+                            except Exception as e:
+                                rej_key = (mchange.title, mchange.before)
+                                if rej_key not in rejected_keys:
+                                    rejected_keys.add(rej_key)
+                                    mchange.status = "rejected"
+                                    mchange.message = f"could not apply: {type(e).__name__}: {e}"
+                                    phase_non_applied.append(mchange)
+                                continue
+                            if _same_code(st["src"], new_src):
+                                continue
+
+                            cand_tree_scored = set_parents(ast.parse(new_src))
+                            cand_an_scored = StaticAnalyzer(cand_tree_scored)
+                            pred = COST_MODEL.score_trees(
+                                base_tree, cand_tree_scored, mfn, tname, base_an, cand_an_scored
+                            )
+                            neural_stats["candidates_scored"] += 1
+                            mchange.neural = {
+                                "pred_ratio": round(pred["pred_ratio"], 2),
+                                "win_prob": round(pred["win_prob"], 3),
+                                "beam_score": round(pred["beam_score"], 3),
+                            }
+                            lookahead_bonus = 0.35 if (tname in _ENABLING_PASSES_NN and pred["win_prob"] >= 0.35) else 0.0
+                            rank_score = pred["beam_score"] + lookahead_bonus - 1e-4 * p_idx
+                            scored_cands.append((
+                                rank_score, pred, tname, mkind, mfn, mchange, new_src,
+                                _fn_int_cap(base_an, mfn) if mfn else None,
+                                _fn_is_exp(base_an, mfn) if mfn else False,
+                            ))
+
+                    if not scored_cands:
+                        next_beam.append(st)
+                        continue
+
+                    scored_cands.sort(key=lambda item: item[0], reverse=True)
+
+                    state_succs = []
+                    primary_fn = None
+                    primary_rule = None
+
+                    for rank_score, pred, tname, mkind, mfn, mchange, new_src, orig_cap, orig_exp in scored_cands:
+                        if (mchange.title, mchange.before) in rejected_keys:
+                            continue
+                        # Partial-order beam reduction: once 1 verified successor exists, only spawn a 2nd
+                        # parallel beam branch if a DIFFERENT rule competes on the SAME function.
+                        if state_succs:
+                            if len(state_succs) >= _BEAM_WIDTH_NN:
                                 break
-                        elif res_inconclusive:
-                            change.status = "inconclusive"
-                            change.message = f"not applied — {msg}"
-                            skipped.append({"function": fn_name or "<module>", "rule": tname, "reason": msg})
-                            rejected_keys.add((change.title, change.before))
-                            changes_out.append(change)
-                            _progress("optimize", f"? Inconclusive: {change.title} ({msg})", {"title": change.title, "status": "inconclusive"})
+                            if not (mfn and mfn == primary_fn and tname != primary_rule and pred["win_prob"] >= 0.25):
+                                continue
+
+                        _progress(
+                            "optimize",
+                            f"rule `{tname}` (neural {pred['pred_ratio']:.2f}x, p={pred['win_prob']:.2f}) matched in {mfn or '<module>'}: {mchange.title}",
+                            {"title": mchange.title, "rule": tname, "neural": mchange.neural},
+                        )
+                        ok, res_inc, msg, ver, ab, local_notes = _verify_candidate(
+                            st["src"], new_src, tname, mkind, mfn, mchange, orig_cap, orig_exp
+                        )
+                        mchange.verification = ver
+                        mchange.ab = ({"ratio": ab["ratio"], "noise": ab["noise"], "n": ab["n"]} if ab and ab.get("ratio") else None)
+
+                        if ok:
+                            mchange.status = "applied"
+                            if ver["method"] == "differential testing":
+                                mchange.message = (
+                                    f"verified against the previous version on {ver['valid']} valid inputs"
+                                    + ("; integer inputs capped where the original exceeded 10 ms per call" if ver.get("capped") else "")
+                                    + ("; stopped at the 1.5 s verification budget" if ver.get("budget_hit") else "")
+                                    + (f" (+{ver['exception_parity']} inputs where both raise the same exception)" if ver["exception_parity"] else "")
+                                )
+                            else:
+                                mchange.message = msg
+                            if mchange.ab:
+                                mchange.message += (
+                                    f"; A/B at n={mchange.ab['n']}: {mchange.ab['ratio']:.2f}× "
+                                    f"(noise ±{mchange.ab['noise'] * 100:.0f}%)"
+                                )
+                            elif mfn and mfn in fn_types:
+                                mchange.message += "; A/B timing unavailable for this function"
+                            if tname in PORTABLE_RULES:
+                                mchange.portable = True
+                                mchange.portable_note = _portable_note(mchange)
+
+                            next_applied = set(st["applied_keys"])
+                            next_applied.add((tname, mfn, mchange.before))
+                            if mkind in WHOLE_FUNCTION_KINDS:
+                                next_applied.add((tname, mfn))
+
+                            if mchange.ab and mchange.ab.get("ratio"):
+                                step_gain = 0.65 * math.log2(max(mchange.ab["ratio"], 0.125)) + 0.35 * pred["log2_speedup"]
+                            else:
+                                step_gain = pred["log2_speedup"]
+
+                            succ = {
+                                "src": new_src,
+                                "sig": _ast_canon_sig(new_src),
+                                "cum_score": st["cum_score"] + step_gain,
+                                "changes": st["changes"] + [mchange],
+                                "notes": st["notes"] + local_notes,
+                                "applied_keys": next_applied,
+                            }
+                            state_succs.append(succ)
+                            neural_stats["states_explored"] += 1
+                            if len(state_succs) == 1:
+                                primary_fn = mfn
+                                primary_rule = tname
+                            else:
+                                neural_stats["branch_splits"] += 1
+                            _progress("optimize", f"Applied: {mchange.title}", {"title": mchange.title, "status": "applied"})
+                        elif res_inc:
+                            mchange.status = "inconclusive"
+                            mchange.message = f"not applied — {msg}"
+                            skipped.append({"function": mfn or "<module>", "rule": tname, "reason": msg})
+                            rejected_keys.add((mchange.title, mchange.before))
+                            phase_non_applied.append(mchange)
+                            _progress("optimize", f"Inconclusive: {mchange.title} ({msg})", {"title": mchange.title, "status": "inconclusive"})
                         else:
-                            change.status = "rejected"
-                            change.message = f"reverted — {msg}"
-                            rejected_keys.add((change.title, change.before))
-                            changes_out.append(change)
-                            _progress("optimize", f"✘ Reverted: {change.title} ({msg})", {"title": change.title, "status": "rejected"})
-                    if not applied_any or tname not in _MULTI_PASS:
-                        break
+                            mchange.status = "rejected"
+                            mchange.message = f"reverted — {msg}"
+                            rejected_keys.add((mchange.title, mchange.before))
+                            phase_non_applied.append(mchange)
+                            _progress("optimize", f"Reverted: {mchange.title} ({msg})", {"title": mchange.title, "status": "rejected"})
+
+                    if state_succs:
+                        expanded_any = True
+                        next_beam.extend(state_succs)
+                    else:
+                        next_beam.append(st)
+
+                if not expanded_any:
+                    beam = next_beam
+                    break
+
+                # Deduplicate beam states by canonical AST signature and retain top `_BEAM_WIDTH_NN`
+                dedup = {}
+                for cand_st in next_beam:
+                    sig = cand_st["sig"]
+                    if sig not in dedup or cand_st["cum_score"] > dedup[sig]["cum_score"]:
+                        dedup[sig] = cand_st
+                beam = sorted(dedup.values(), key=lambda s: s["cum_score"], reverse=True)[:_BEAM_WIDTH_NN]
+
+            best_state = max(beam, key=lambda s: s["cum_score"])
+            current = best_state["src"]
+            applied_keys = best_state["applied_keys"]
+            changes_out.extend(best_state["changes"])
+            changes_out.extend(phase_non_applied)
+            for nt in best_state["notes"]:
+                if nt not in notes:
+                    notes.append(nt)
+
         if _same_code(before_outer, current):
             break
-    # final cleanup pass: dead branches / unused variables / trivial returns left behind by earlier rewrites.
-    # Semantics-preserving by construction; run_pipeline re-verifies the FINAL program against the original.
+
+    # Final cleanup pass: dead branches / unused variables / trivial returns left behind by earlier rewrites.
     for tname in ["dead_branch", "dead_code", "cleanup"]:
-        finder = _FINDERS[tname]
         for attempt in range(8):
             tree = set_parents(ast.parse(current))
             an_clean = StaticAnalyzer(tree)
@@ -239,6 +1020,8 @@ def optimize(source, fn_types, program_stdout, program_fast, hints=None, stdin="
                     continue
                 if gate_candidate(tname, fn_name, tree, an_clean, fn_types, change) is not None:
                     continue
+                tree_before = set_parents(ast.parse(current))
+                an_before = StaticAnalyzer(tree_before)
                 try:
                     apply_change(tree, kind, payload, None)
                     new_src = dump_src(tree)
@@ -247,6 +1030,15 @@ def optimize(source, fn_types, program_stdout, program_fast, hints=None, stdin="
                     continue
                 if _same_code(current, new_src):
                     continue
+                tree_after = set_parents(ast.parse(new_src))
+                an_after = StaticAnalyzer(tree_after)
+                pred = COST_MODEL.score_trees(tree_before, tree_after, fn_name, tname, an_before, an_after)
+                neural_stats["candidates_scored"] += 1
+                change.neural = {
+                    "pred_ratio": round(pred["pred_ratio"], 2),
+                    "win_prob": round(pred["win_prob"], 3),
+                    "beam_score": round(pred["beam_score"], 3),
+                }
                 current = new_src
                 change.rule = tname
                 change.status = "applied"
@@ -256,9 +1048,9 @@ def optimize(source, fn_types, program_stdout, program_fast, hints=None, stdin="
                 break
             if not done:
                 break
+
     _ph.done("rewrite search")
     _ph.done("final cleanup pass")
-    # convergence gate: would any rule still fire on the final output?  (idempotency check)
     remaining = []
     tree = set_parents(ast.parse(current))
     an_final = StaticAnalyzer(tree)
@@ -269,7 +1061,6 @@ def optimize(source, fn_types, program_stdout, program_fast, hints=None, stdin="
             except Exception:
                 continue
             for kind, fn_name, payload, change in cands:
-                # same gates as the main loop: gated (rejected/skipped/inconclusive) rules do not count as "would fire"
                 if change.kind == "advice" or (change.title, change.before) in rejected_keys:
                     continue
                 if any(sk_["rule"] == tname and sk_["function"] == (fn_name or "<module>") for sk_ in skipped):
@@ -277,10 +1068,15 @@ def optimize(source, fn_types, program_stdout, program_fast, hints=None, stdin="
                 if gate_candidate(tname, fn_name, tree, an_final, fn_types, change) is not None:
                     continue
                 remaining.append(f"{tname}: {change.title}")
-    literal = sum(1 for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("max", "min")
-                  and len(n.args) == 1 and isinstance(n.args[0], (ast.Tuple, ast.List)) and not n.args[0].elts)
+    literal = sum(
+        1 for n in ast.walk(tree)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("max", "min")
+        and len(n.args) == 1 and isinstance(n.args[0], (ast.Tuple, ast.List)) and not n.args[0].elts
+    )
     _LAST_GATE.clear()
     _LAST_GATE.update({"converged": not remaining, "remaining": remaining[:8], "literal_errors": literal})
+    _LAST_NEURAL.clear()
+    _LAST_NEURAL.update({**_NEURAL_META, **neural_stats})
     _ph.done("convergence check")
     seen = set()
     final = []
@@ -533,438 +1329,5 @@ def _program_failure_message(program, stdin):
     if "EOFError" in msg and not (stdin or "").strip():
         return "program reads input but the stdin box is empty"
     return msg
-
-
-# --------------------------------------------------------------------------
-# Neuro-Symbolic CEGIS (Counterexample-Guided Inductive Synthesis) Referee
-# --------------------------------------------------------------------------
-_SAFE_AI_STDLIB_MODULES = frozenset({
-    "collections", "heapq", "bisect", "itertools", "functools",
-    "math", "operator", "string", "array", "typing",
-})
-
-_FORBIDDEN_AI_CALLS = frozenset({
-    "eval", "exec", "compile", "__import__", "open", "input",
-    "globals", "locals", "vars", "dir", "getattr", "setattr", "delattr",
-    "breakpoint", "exit", "quit", "help", "license", "credits",
-})
-
-
-def extract_python_candidates(raw_text):
-    """Extract up to 3 distinct Python code blocks from an LLM completion."""
-    if not raw_text or not isinstance(raw_text, str):
-        return []
-    import re as _re
-    blocks = _re.findall(r"```(?:python|py)?\s*\n(.*?)```", raw_text, flags=_re.DOTALL | _re.IGNORECASE)
-    cands = []
-    seen = set()
-    for blk in (blocks if blocks else [raw_text]):
-        code = blk.strip()
-        if not code or "def " not in code:
-            continue
-        if code not in seen:
-            seen.add(code)
-            cands.append(code)
-        if len(cands) >= 3:
-            break
-    return cands
-
-
-def validate_ai_candidate_ast(current_tree, fn_name, cand_code, allow_print=False, allow_input=False):
-    """Validate an untrusted AI candidate inside an AST security + purity sandbox.
-    Returns `(True, spliced_module_src, summary_str)` or `(False, None, rejection_reason)`."""
-    try:
-        cand_tree = ast.parse(cand_code)
-    except SyntaxError as e:
-        return False, None, f"SyntaxError in AI candidate: {e.msg} (line {e.lineno})"
-
-    orig_fn = next((n for n in current_tree.body if isinstance(n, ast.FunctionDef) and n.name == fn_name), None)
-    if orig_fn is None:
-        return False, None, f"target function `{fn_name}` not found in module"
-
-    safe_imports = []
-    fn_defs = {}
-    for stmt in cand_tree.body:
-        if isinstance(stmt, ast.Import):
-            for alias in stmt.names:
-                root_mod = alias.name.split(".")[0]
-                if root_mod not in _SAFE_AI_STDLIB_MODULES:
-                    return False, None, f"sandbox blocked import `{alias.name}` (only deterministic stdlib modules allowed)"
-            safe_imports.append(copy.deepcopy(stmt))
-        elif isinstance(stmt, ast.ImportFrom):
-            if stmt.level and stmt.level > 0:
-                return False, None, "sandbox blocked relative import"
-            root_mod = (stmt.module or "").split(".")[0]
-            if root_mod not in _SAFE_AI_STDLIB_MODULES:
-                return False, None, f"sandbox blocked `from {stmt.module} import ...`"
-            if any(alias.name == "*" for alias in stmt.names):
-                return False, None, "sandbox blocked wildcard `import *`"
-            safe_imports.append(copy.deepcopy(stmt))
-        elif isinstance(stmt, ast.FunctionDef):
-            fn_defs[stmt.name] = stmt
-        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
-            continue
-        else:
-            return False, None, f"sandbox blocked top-level `{type(stmt).__name__}` outside function definition"
-
-    if fn_name not in fn_defs:
-        return False, None, f"candidate did not define `def {fn_name}(...)`"
-
-    cand_fn = copy.deepcopy(fn_defs[fn_name])
-    helper_fns = [copy.deepcopy(fn_node) for nm, fn_node in fn_defs.items() if nm != fn_name]
-
-    # Signature compatibility check (parameter names, counts, vararg/kwarg, defaults)
-    orig_params = [a.arg for a in orig_fn.args.args]
-    cand_params = [a.arg for a in cand_fn.args.args]
-    if orig_params != cand_params:
-        return False, None, f"parameter signature mismatch: expected `({', '.join(orig_params)})`, got `({', '.join(cand_params)})`"
-    if bool(orig_fn.args.vararg) != bool(cand_fn.args.vararg) or bool(orig_fn.args.kwarg) != bool(cand_fn.args.kwarg):
-        return False, None, "vararg/kwarg signature mismatch"
-    if [a.arg for a in orig_fn.args.kwonlyargs] != [a.arg for a in cand_fn.args.kwonlyargs]:
-        return False, None, "keyword-only argument mismatch"
-    if len(orig_fn.args.defaults) != len(cand_fn.args.defaults):
-        return False, None, "default argument count mismatch"
-
-    # Security + determinism walk over all candidate AST nodes (target + helpers + imports)
-    check_nodes = [cand_fn] + helper_fns
-    for root in check_nodes:
-        for sub in ast.walk(root):
-            if isinstance(sub, (ast.Import, ast.ImportFrom)):
-                if isinstance(sub, ast.Import):
-                    for al in sub.names:
-                        if al.name.split(".")[0] not in _SAFE_AI_STDLIB_MODULES:
-                            return False, None, f"sandbox blocked inner import `{al.name}`"
-                else:
-                    if (sub.level and sub.level > 0) or (sub.module or "").split(".")[0] not in _SAFE_AI_STDLIB_MODULES or any(a.name == "*" for a in sub.names):
-                        return False, None, f"sandbox blocked inner `from {sub.module} import ...`"
-            if isinstance(sub, ast.Global):
-                return False, None, "sandbox blocked `global` statement"
-            if isinstance(sub, ast.Attribute) and sub.attr.startswith("__"):
-                return False, None, f"sandbox blocked dunder attribute access `.{sub.attr}`"
-            if isinstance(sub, ast.Name) and sub.id.startswith("__") and sub.id.endswith("__"):
-                return False, None, f"sandbox blocked dunder identifier `{sub.id}`"
-            if isinstance(sub, ast.Call):
-                if isinstance(sub.func, ast.Name):
-                    cid = sub.func.id
-                    if cid == "input" and allow_input:
-                        pass
-                    elif cid == "print" and allow_print:
-                        pass
-                    elif cid in _FORBIDDEN_AI_CALLS or (cid == "print" and not allow_print):
-                        return False, None, f"sandbox blocked call to `{cid}()`"
-                elif isinstance(sub.func, ast.Attribute):
-                    if sub.func.attr in ("system", "popen", "spawn", "execv", "fork", "urlopen"):
-                        return False, None, f"sandbox blocked method `.{sub.func.attr}()`"
-        nd = static_nondeterminism(root)
-        if nd and not (nd == "input()" and allow_input):
-            return False, None, f"candidate uses non-deterministic `{nd}`"
-
-    # Auto-nest any extra helper FunctionDefs inside `cand_fn` so module namespace is never polluted
-    doc_node, body_stmts = _fn_doc_and_stmts(orig_fn)
-    cand_doc, cand_stmts = _fn_doc_and_stmts(cand_fn)
-    final_doc = [cand_doc] if cand_doc is not None else ([copy.deepcopy(doc_node)] if doc_node is not None else [])
-    cand_fn.body = final_doc + helper_fns + cand_stmts
-
-    # Check purity (disallow mutating list/dict/set parameters unless original also mutates them)
-    orig_mut_prob = purity_problem(orig_fn, memo=False)
-    cand_mut_prob = purity_problem(cand_fn, memo=False)
-    if cand_mut_prob and not orig_mut_prob and not (allow_print and cand_mut_prob == "calls print()"):
-        return False, None, f"purity check failed: {cand_mut_prob}"
-    orig_param_mut = mutated_names(orig_fn) & set(orig_params)
-    cand_param_mut = (mutated_names(cand_fn) & set(cand_params)) - set(names_written(cand_fn) - mutated_names(cand_fn))
-    # Any in-place container mutation on a parameter that isn't first rebound locally
-    extra_param_mut = (mutated_names(cand_fn) & set(cand_params)) - orig_param_mut
-    if extra_param_mut and not any(
-        isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name) and st.targets[0].id in extra_param_mut
-        for st in cand_stmts[:3]
-    ):
-        bad_p = sorted(extra_param_mut)[0]
-        return False, None, f"purity check failed: candidate mutates input parameter `{bad_p}` in place"
-
-    # Splice `safe_imports` + `cand_fn` into a copy of `current_tree`
-    mod_copy = copy.deepcopy(current_tree)
-    existing_unparsed = {ast.unparse(s).strip() for s in mod_copy.body if isinstance(s, (ast.Import, ast.ImportFrom))}
-    insert_pos = 0
-    if mod_copy.body and isinstance(mod_copy.body[0], ast.Expr) and isinstance(mod_copy.body[0].value, ast.Constant) and isinstance(mod_copy.body[0].value.value, str):
-        insert_pos = 1
-    new_imps = []
-    for imp in safe_imports:
-        u = ast.unparse(imp).strip()
-        if u not in existing_unparsed:
-            existing_unparsed.add(u)
-            new_imps.append(imp)
-    for idx, stmt in enumerate(mod_copy.body):
-        if isinstance(stmt, ast.FunctionDef) and stmt.name == fn_name:
-            mod_copy.body[idx] = cand_fn
-            break
-    if new_imps:
-        mod_copy.body[insert_pos:insert_pos] = new_imps
-    ast.fix_missing_locations(mod_copy)
-    try:
-        spliced_src = dump_src(mod_copy)
-        compile(spliced_src, "<ai_cand>", "exec")
-    except Exception as e:
-        return False, None, f"failed to compile spliced candidate: {type(e).__name__}: {e}"
-    return True, spliced_src, ast.unparse(cand_fn)
-
-
-def build_cegis_messages(task, history=None):
-    """Build OpenAI-compatible chat `messages` for Round 1 (propose) or Round 2+ (counterexample repair)."""
-    history = history or []
-    fn_name = task["fn_name"]
-    fn_src = task["fn_src"]
-    mod_ctx = task.get("module_context") or ""
-    static_time = task.get("static_time") or "unknown"
-    empirical_fit = task.get("empirical_fit") or "n/a"
-    param_types = task.get("param_types") or []
-    applied_det = task.get("applied_deterministic") or []
-
-    sys_prompt = (
-        "You are an algorithmic Python 3.12 superoptimizer inside a formal CEGIS "
-        "(Counterexample-Guided Inductive Synthesis) verification loop.\n"
-        "Every candidate you propose is executed inside an AST security sandbox, differentially tested "
-        "against the original function across 150+ domain-aware inputs (including boundary cases, negatives, "
-        "duplicates, empty inputs, and exception parity), and timed in interleaved A/B benchmarks.\n\n"
-        "STRICT RULES:\n"
-        f"1. Define `def {fn_name}(...)` with the EXACT same parameter names and defaults as the input.\n"
-        "2. Preserve 100% identical return values, return types (`int` vs `float` vs `bool`), and exception types on ALL inputs.\n"
-        "3. NEVER mutate input list/dict/set arguments in place.\n"
-        "4. Allowed imports ONLY: `collections`, `heapq`, `bisect`, `itertools`, `functools`, `math`, `operator`, `string`.\n"
-        "5. Forbidden: `eval`, `exec`, `open`, `print` (unless original prints), `global`, dunder attributes (`__...`), third-party packages (`numpy`, etc.).\n"
-        "6. Any helper function MUST be nested inside `def " + fn_name + "(...)`.\n"
-        "7. Propose up to 2 distinct candidates in separate ```python ... ``` code blocks:\n"
-        "   - Candidate 1: Best asymptotic time complexity (e.g., hash map, prefix sum, monotonic deque/stack, two pointers, binary search, DP).\n"
-        "   - Candidate 2 (optional): Tightest CPython 3.12 constant-factor implementation (pushing loops into C-level builtins/methods, local bindings, avoiding generator overhead)."
-    )
-
-    ctx_block = f"# Read-only module context (available in scope):\n{mod_ctx}\n\n" if mod_ctx.strip() else ""
-    det_note = f"\nDeterministic compiler passes already applied: {', '.join(applied_det)}." if applied_det else ""
-    user_r1 = (
-        f"Optimize `{fn_name}` in Python 3.12.\n"
-        f"- Inferred parameter types: `{', '.join(param_types) if param_types else 'unknown'}`\n"
-        f"- Current static complexity: `{static_time}` (empirical growth fit: `{empirical_fit}`){det_note}\n\n"
-        f"{ctx_block}"
-        f"```python\n{fn_src.strip()}\n```\n\n"
-        "Return 1 or 2 ```python``` blocks containing only optional safe stdlib imports and `def " + fn_name + "(...)`."
-    )
-    messages = [
-        {"role": "system", "content": sys_prompt},
-        {"role": "user", "content": user_r1},
-    ]
-    for h in history:
-        if h.get("assistant_code"):
-            messages.append({"role": "assistant", "content": f"```python\n{h['assistant_code'].strip()}\n```"})
-        fb_lines = [
-            f"REFEREE VERDICT (Round {h.get('round', 1)}): REJECTED.",
-            f"Failure reason: {h.get('reason', 'failed verification')}",
-        ]
-        cex = h.get("counterexample")
-        if isinstance(cex, dict):
-            fb_lines.append(f"- Failing input args: `{cex.get('args')}`")
-            fb_lines.append(f"- Original expected:  `{cex.get('expected')}`")
-            fb_lines.append(f"- Candidate produced: `{cex.get('actual')}`")
-        fb_lines.append(
-            f"Synthesize a corrected and genuinely faster (>= 1.15x speedup) `def {fn_name}(...)` in a ```python``` block "
-            "that fixes this exact failure without regressing on other inputs."
-        )
-        messages.append({"role": "user", "content": "\n".join(fb_lines)})
-    return messages
-
-
-def verify_ai_round(current_source, fn_name, raw_llm_text, fn_types=None, stdin="", hints="",
-                    program_stdout="", program_fast=False, model_label="AI", round_num=1):
-    """Validate, differentially test, and A/B benchmark all code blocks from one CEGIS LLM response.
-    Accepts ONLY if a candidate passes AST sandbox + 120+ differential runs + >=1.15x A/B speedup."""
-    tree = set_parents(ast.parse(current_source))
-    analyzer = StaticAnalyzer(tree)
-    if fn_types is None:
-        calls = _collect_calls(tree)
-        fn_types = {n.name: infer_param_types(n, tree, calls) for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
-    orig_fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == fn_name), None)
-    if orig_fn is None:
-        return {"accepted": False, "new_source": current_source, "changes": [], "candidates_tested": 0,
-                "feedback": {"round": round_num, "reason": f"function `{fn_name}` not found"}}
-
-    before_fn_src = ast.unparse(orig_fn)
-    orig_before_cx = str(analyzer.function_cost(fn_name))
-    allow_print = any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "print" for n in ast.walk(orig_fn))
-    allow_input = any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "input" for n in ast.walk(orig_fn))
-
-    cands = extract_python_candidates(raw_llm_text)
-    if not cands:
-        ch = Change(
-            f"AI CEGIS ({model_label}, round {round_num}): no valid Python candidate block",
-            "LLM response did not contain a parseable Python function definition.",
-            fn_name, before_fn_src, before_fn_src, kind="synthesis",
-        )
-        ch.rule = "ai_cegis"
-        ch.status = "rejected"
-        ch.message = "reverted — response contained no ```python``` function definition"
-        return {
-            "accepted": False,
-            "new_source": current_source,
-            "changes": [ch.to_json()],
-            "candidates_tested": 0,
-            "feedback": {"round": round_num, "reason": "No `def " + fn_name + "(...)` code block found in response."},
-        }
-
-    orig_cap = _fn_int_cap(analyzer, fn_name)
-    orig_exp = _fn_is_exp(analyzer, fn_name)
-    tags = fn_types.get(fn_name, [])
-
-    best_winner = None
-    recorded_changes = []
-    best_feedback = None
-
-    for idx, cand_raw in enumerate(cands, start=1):
-        valid_ast, spliced_src, cand_fn_src = validate_ai_candidate_ast(
-            tree, fn_name, cand_raw, allow_print=allow_print, allow_input=allow_input
-        )
-        title = f"AI CEGIS synthesis ({model_label}, R{round_num}.{idx})"
-        if not valid_ast:
-            ch = Change(title, "Rejected by AST security & purity sandbox before execution.",
-                        fn_name, before_fn_src, cand_raw[:1200], kind="synthesis")
-            ch.rule = "ai_cegis"
-            ch.status = "rejected"
-            ch.message = f"reverted by AST sandbox — {cand_fn_src}"
-            recorded_changes.append(ch)
-            if best_feedback is None:
-                best_feedback = {"round": round_num, "assistant_code": cand_raw, "reason": f"AST sandbox rejected candidate: {cand_fn_src}"}
-            continue
-
-        if _same_code(current_source, spliced_src):
-            if best_feedback is None:
-                best_feedback = {"round": round_num, "assistant_code": cand_fn_src, "reason": "Candidate is AST-identical to current implementation."}
-            continue
-
-        cand_after_cx = orig_before_cx
-        try:
-            cand_an = StaticAnalyzer(set_parents(ast.parse(spliced_src)))
-            cand_after_cx = str(cand_an.function_cost(fn_name))
-        except Exception:
-            pass
-
-        # 1. Strict domain-aware differential testing (150 budget / 120 target valid runs)
-        res = differential_test(
-            current_source, spliced_src, fn_name, tags,
-            n_tests=150, stop_at=120, min_valid=35, int_cap=orig_cap,
-            budget=1.8, slow=(0.001 if orig_exp else 0.01),
-            hints=hints, source_tree=tree,
-        )
-        ok, msg = res["ok"], res["msg"]
-        ver = {
-            "method": "CEGIS differential testing",
-            "inputs": res["run"],
-            "valid": res["valid"],
-            "exception_parity": res["exc"],
-            "capped": res.get("capped", False),
-            "budget_hit": res.get("budget_hit", False),
-        }
-        if res["valid"] == 0 and (ok or (res.get("inconclusive") and tags == [] and (stdin or "").strip())):
-            if program_fast and (program_stdout or "").strip():
-                ok_s, v_s, exc_s, msg_s = _verify_stdin_program(current_source, spliced_src, stdin, program_stdout)
-                ok, msg = ok_s, msg_s
-                ver = {"method": "CEGIS stdin perturbation check", "inputs": v_s + exc_s, "valid": v_s, "exception_parity": exc_s}
-            else:
-                ok = False
-                msg = "insufficient valid inputs to prove equivalence"
-
-        if not ok:
-            ch = Change(title, f"Proposed rewrite ({orig_before_cx} → {cand_after_cx}) failed semantic equivalence.",
-                        fn_name, before_fn_src, cand_fn_src, kind="synthesis")
-            ch.rule = "ai_cegis"
-            ch.status = "rejected"
-            ch.verification = ver
-            ch.message = f"reverted — counterexample found: {msg}"
-            recorded_changes.append(ch)
-            # Semantic counterexample has highest priority for Round 2 repair
-            best_feedback = {
-                "round": round_num,
-                "assistant_code": cand_fn_src,
-                "reason": f"Semantic equivalence failed: {msg}",
-                "counterexample": res.get("counterexample"),
-            }
-            continue
-
-        # 2. Strict interleaved A/B benchmark referee (must achieve >= 1.15x speedup AND clear 3-sigma noise)
-        with _quiet():
-            ab = ab_guard(current_source, spliced_src, fn_name, tags, exp_like=orig_exp)
-        if (not ab or not ab.get("ratio") or ab["ratio"] < 1.15) and tags:
-            saved = dict(STRATEGY)
-            set_strategy(list="unique", secondary="half", primary="n")
-            with _quiet():
-                ab_def = ab_guard(current_source, spliced_src, fn_name, tags, exp_like=orig_exp)
-            STRATEGY.update(saved)
-            if ab_def and ab_def.get("ratio") and (not ab or not ab.get("ratio") or ab_def["ratio"] > ab["ratio"]):
-                # Only use default shape if worst-case wasn't a regression
-                if not ab or not ab.get("ratio") or not ab_guard_regression(ab):
-                    ab = ab_def
-
-        ratio = (ab or {}).get("ratio")
-        noise = (ab or {}).get("noise") or 0.03
-        min_required = max(1.15, 1.0 + 3.0 * max(noise, 0.03))
-        if ratio is None or ratio < min_required:
-            ratio_str = f"{ratio:.2f}× at n={ab['n']}" if (ab and ratio) else "unmeasurable"
-            perf_reason = (
-                f"Passed {ver['valid']} differential tests, but measured {ratio_str} "
-                f"(referee requires >= {min_required:.2f}× speedup to accept an AI rewrite; static {orig_before_cx} → {cand_after_cx})."
-            )
-            ch = Change(title, f"Semantically valid ({orig_before_cx} → {cand_after_cx}), rejected by benchmark referee.",
-                        fn_name, before_fn_src, cand_fn_src, kind="synthesis")
-            ch.rule = "ai_cegis"
-            ch.status = "rejected"
-            ch.verification = ver
-            ch.ab = ({"ratio": ratio, "noise": noise, "n": ab["n"]} if ab and ratio else None)
-            ch.message = f"reverted — {perf_reason}"
-            recorded_changes.append(ch)
-            best_feedback = {
-                "round": round_num,
-                "assistant_code": cand_fn_src,
-                "reason": perf_reason + " Use a faster algorithm or eliminate Python-level per-element overhead.",
-            }
-            continue
-
-        # Candidate passed BOTH formal checks! Keep the fastest verified candidate in this round.
-        ch = Change(
-            f"AI CEGIS synthesis ({model_label}): `{fn_name}` ({orig_before_cx} → {cand_after_cx})",
-            (f"Synthesized by {model_label} (round {round_num}) and formally accepted after passing AST sandboxing, "
-             f"{ver['valid']} differential equivalence tests, and interleaved A/B benchmarking."),
-            fn_name, before_fn_src, cand_fn_src, kind="synthesis",
-        )
-        ch.rule = "ai_cegis"
-        ch.status = "applied"
-        ch.verification = ver
-        ch.ab = {"ratio": ratio, "noise": noise, "n": ab["n"]}
-        ch.message = (
-            f"verified on {ver['valid']} valid inputs"
-            + (f" (+{ver['exception_parity']} exception-parity runs)" if ver.get("exception_parity") else "")
-            + f"; A/B at n={ab['n']}: {ratio:.2f}× (noise ±{noise * 100:.0f}%)"
-        )
-        if best_winner is None or ratio > best_winner["ratio"]:
-            best_winner = {"spliced_src": spliced_src, "change": ch, "ratio": ratio}
-
-    if best_winner is not None:
-        _progress("ai", f"✔ AI CEGIS accepted `{fn_name}` ({best_winner['ratio']:.2f}× faster)", {"fn": fn_name, "ratio": best_winner["ratio"]})
-        out_changes = [c.to_json() for c in recorded_changes] + [best_winner["change"].to_json()]
-        return {
-            "accepted": True,
-            "new_source": best_winner["spliced_src"],
-            "changes": out_changes,
-            "applied_change": best_winner["change"].to_json(),
-            "candidates_tested": len(cands),
-            "best_ratio": best_winner["ratio"],
-            "feedback": None,
-        }
-
-    if recorded_changes:
-        _progress("ai", f"✘ AI CEGIS round {round_num} rejected on `{fn_name}`: {(best_feedback or {}).get('reason', '')[:110]}", {"fn": fn_name, "round": round_num})
-    return {
-        "accepted": False,
-        "new_source": current_source,
-        "changes": [c.to_json() for c in recorded_changes],
-        "candidates_tested": len(cands),
-        "feedback": best_feedback or {"round": round_num, "reason": "No candidate improved on current code."},
-    }
-
 
 

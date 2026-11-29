@@ -44,17 +44,14 @@ RULES = [
      "desc": "Manual `max`/`min` scans, element-equality counting, and first-index search loops → `max`/`min`/`.count()`/`.find()`/`.index()`."},
     {"id": "cleanup", "layer": "idiom", "name": "Cleanup", "desc": "if X: return True/False → return X; temp-before-return; unused pure assignments."},
     {"id": "idioms", "layer": "idiom", "name": "Loop idioms", "desc": "append→comprehension, accumulate→sum, flag→any."},
-    {"id": "ai_cegis", "layer": "synthesis", "name": "Neuro-symbolic AI synthesis (CEGIS)",
-     "desc": "Optional LLM candidate synthesis with AST sandbox, 120-run counterexample-guided repair, and A/B + A/A regression gating."},
     {"id": "fast_io", "layer": "advisory", "name": "Fast input() (advice only)", "desc": "Never applied automatically: sys.stdin.readline keeps the newline and returns '' at EOF."},
 ]
 
 KNOWN_GAPS = [
-    "Deterministic rules cover fixed AST patterns; open-ended algorithmic synthesis requires enabling the optional Neuro-Symbolic AI (CEGIS) pass.",
-    "Deterministic algorithm templates cover max-subarray, subarray-sum-equals-K, LIS, fixed-window sums, and sliding-window max/min (monotonic deque); interval scheduling, knapsack/DP rolling arrays, and ternary search rely on AI synthesis.",
+    "Algorithm templates cover max-subarray, subarray-sum-equals-K, LIS, fixed-window sums, and sliding-window max/min (monotonic deque) — not arbitrary graph/DP/greedy problems.",
     "Reachability reasoning uses linear integer facts and unmutated module constants only. It cannot prove k >= 0 from nothing — an unvalidated parameter keeps a live fallback branch, reported as conditional complexity.",
     "Join rewrites are kept even when CPython shows no gain (CPython hides quadratic str concatenation); their PyPy benefit is not measured here.",
-    "No deferred-modulo, bulk stdin/stdout rewriting, or general recursion → iteration conversion in the deterministic rule set.",
+    "No deferred-modulo, bulk stdin/stdout rewriting, or general recursion → iteration conversion.",
     "No PyPy / Numba / Cython backends. Nothing here is benchmarked on a JIT.",
     "Prefix sums are exact for ints; float data can differ in the last bits.",
     "Verification is randomized + domain-aware differential testing on bounded inputs, not a formal SMT proof.",

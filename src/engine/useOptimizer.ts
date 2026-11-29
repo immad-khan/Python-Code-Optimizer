@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import EngineWorker from "./pyodide.worker?worker&inline";
-import type { AIConfig, EngineStatus, LogEntry, PipelineResult, WorkerOut } from "./types";
+import type { EngineStatus, LogEntry, PipelineResult, WorkerOut } from "./types";
 
 const ANALYSIS_TIMEOUT_MS = 150_000;
 
@@ -91,7 +91,6 @@ export function useOptimizer() {
     return () => workerRef.current?.terminate();
   }, [spawn]);
 
-  // live elapsed timer while running
   useEffect(() => {
     if (status !== "running") return;
     const t = window.setInterval(() => setElapsed(performance.now() - startRef.current), 100);
@@ -99,26 +98,25 @@ export function useOptimizer() {
   }, [status]);
 
   const analyze = useCallback(
-    (code: string, hints = "", stdin = "", ai?: AIConfig) => {
+    (code: string, hints = "", stdin = "") => {
       if (!workerRef.current || status === "running") return;
       const id = ++idRef.current;
-      const budgetMs = ai?.enabled ? 240_000 : ANALYSIS_TIMEOUT_MS;
       startRef.current = performance.now();
       setLog([]);
       setResult(null);
       setError(null);
       setElapsed(0);
       setStatus("running");
-      pushLog("start", ai?.enabled ? `Sending code to deterministic passes + CEGIS (${ai.model})…` : "Sending code to the engine…");
-      workerRef.current.postMessage({ type: "analyze", id, code, hints, stdin, ai });
+      pushLog("start", "Sending code to neural-guided optimizer…");
+      workerRef.current.postMessage({ type: "analyze", id, code, hints, stdin });
       clearTimer();
       timeoutRef.current = window.setTimeout(() => {
         setError(
-          `Analysis exceeded ${budgetMs / 1000}s — the code probably contains a very long or infinite loop. The engine was restarted.`
+          `Analysis exceeded ${ANALYSIS_TIMEOUT_MS / 1000}s — the code probably contains a very long or infinite loop. The engine was restarted.`
         );
         pushLog("error", "Timeout — engine restarted");
         spawn();
-      }, budgetMs);
+      }, ANALYSIS_TIMEOUT_MS);
     },
     [pushLog, spawn, status]
   );
