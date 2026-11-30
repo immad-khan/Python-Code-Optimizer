@@ -38,12 +38,12 @@
         </mxCell>
 
         <!-- Step 2: Static Analyzer & Type Inference -->
-        <mxCell id="L_s2" value="StaticAnalyzer.analyze() + infer_types()&#xa;(Symbolic Big-O &amp; Parameter Shapes)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+        <mxCell id="L_s2" value="StaticAnalyzer.analyze() + infer_param_types()&#xa;(Symbolic Big-O &amp; Parameter Shapes)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
           <mxGeometry x="170" y="305" width="280" height="48" as="geometry" />
         </mxCell>
 
         <!-- Step 3: Rule Discovery & Neural Scoring -->
-        <mxCell id="L_s3" value="Run 36 AST Finders (_FINDERS) &amp; Rank via&#xa;COST_MODEL.score_trees() (Beam Width K = 2)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+        <mxCell id="L_s3" value="Run 40 AST Finders (_FINDERS) &amp; Rank via&#xa;COST_MODEL.score_trees() (Beam Width K = 2)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
           <mxGeometry x="170" y="383" width="280" height="48" as="geometry" />
         </mxCell>
 

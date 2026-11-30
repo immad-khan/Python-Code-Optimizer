@@ -141,7 +141,7 @@ STR_NAMES = {"s", "string", "text", "word", "str_", "s1", "s2", "pattern", "sent
 MATRIX_NAMES = {"matrix", "grid", "board", "mat", "table", "graph_matrix"}
 DICT_NAMES = {"d", "dct", "mapping", "dictionary", "graph", "adj", "memo", "cache", "freq",
               "counts", "hashmap", "lookup"}
-SET_LIKE_CALLS = {"set", "frozenset", "dict", "Counter", "defaultdict", "OrderedDict"}
+SET_LIKE_CALLS = {"set", "frozenset", "dict", "Counter", "defaultdict", "OrderedDict", ".Counter", ".defaultdict", ".OrderedDict", ".fromkeys"}
 MUTATING_METHODS = {"append", "extend", "insert", "pop", "remove", "sort", "reverse", "clear",
                     "update", "add", "discard", "setdefault", "popitem", "appendleft", "popleft",
                     "push", "put"}
@@ -624,6 +624,8 @@ class StaticAnalyzer:
         for n in ast.walk(tree):
             if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
                 v = n.value
+                if isinstance(v, ast.IfExp) and isinstance(v.orelse, ast.Constant) and v.orelse.value is None:
+                    v = v.body
                 if isinstance(v, (ast.Set, ast.Dict, ast.SetComp, ast.DictComp)):
                     self.set_like.add(n.targets[0].id)
                 elif isinstance(v, ast.Call) and call_name(v) in SET_LIKE_CALLS:
@@ -659,7 +661,7 @@ class StaticAnalyzer:
             src = ast.unparse(iter_node)
             if "** 0.5" in src or "sqrt(" in src or "isqrt(" in src:
                 return CSQRT
-            if "log" in src:
+            if "log" in src or "bit_length(" in src:
                 return CLOG
             # range(len(x)//2) etc are still linear
             return CN
@@ -823,7 +825,7 @@ class StaticAnalyzer:
             return C1 if rhs.id in self.set_like else CN
         if isinstance(rhs, ast.Call):
             cn = call_name(rhs)
-            if cn in (".keys", "set", "dict", "range", "frozenset"):
+            if cn in (".keys", "set", "dict", "range", "frozenset", ".fromkeys", "Counter", ".Counter"):
                 return C1
             return CN
         if isinstance(rhs, ast.Constant):
@@ -863,16 +865,17 @@ class StaticAnalyzer:
             return C1          # per-element string method: elements are pieces of the input, O(1) in the input size
         if cn in self.functions and isinstance(node.func, ast.Name):
             return self.function_cost(cn)
-        if cn in ("sorted", ".sort"):
+        if cn in ("sorted", ".sort", ".most_common"):
             return CNLOGN
         if cn in ("sum", "max", "min", "len", "list", "tuple", "set", "any", "all", "reversed",
                   "enumerate", "zip", "map", "filter", "dict", "frozenset", ".copy", ".join",
                   ".count", ".index", ".remove", ".extend", ".split", ".replace", ".find", ".reverse",
-                  ".values", ".keys", ".items", ".lower", ".upper", ".strip", "Counter", "deepcopy",
-                  ".union", ".intersection", ".difference", "isinstance", ".startswith", ".endswith"):
+                  ".values", ".keys", ".items", ".lower", ".upper", ".strip", "Counter", ".Counter", "deepcopy",
+                  ".union", ".intersection", ".difference", "isinstance", ".startswith", ".endswith",
+                  ".fromkeys", ".from_iterable"):
             if cn == "len":
                 return C1
-            if cn in ("enumerate", "zip", "map", "filter", "reversed", "isinstance"):
+            if cn in ("enumerate", "zip", "map", "filter", "reversed", "isinstance", ".from_iterable"):
                 return C1
             if cn in ("sum", "max", "min") and node.args and isinstance(node.args[0], ast.GeneratorExp):
                 return self.comp_cost(node.args[0], fn)
@@ -884,11 +887,12 @@ class StaticAnalyzer:
             if cn == ".pop" and node.args and is_const_int(node.args[0]) and node.args[0].value == -1:
                 return C1
             return CN
-        if cn in ("factorial",):
+        base_cn = cn.lstrip(".")
+        if base_cn in ("factorial", "perm", "comb", "prod"):
             return CN
-        if cn in ("pow", "gcd", "isqrt", "bisect", "bisect_left", "bisect_right", "insort", "heappush", "heappop", "log", "log2"):
+        if base_cn in ("pow", "gcd", "lcm", "isqrt", "bisect", "bisect_left", "bisect_right", "insort", "heappush", "heappop", "log", "log2", "bit_length"):
             return CLOG
-        if cn in ("permutations",):
+        if base_cn in ("permutations",):
             return Cx(fact=True)
         if cn == "range":
             return C1
@@ -1851,10 +1855,23 @@ def make_small_args(tags, seed, test_idx=0, int_cap=None, hints=None, shapes=Non
 # ---- argument shapes ---------------------------------------------------------------
 def _usage_tag(fn, p):
     """Type tag for parameter p from how it is used (graph before generic subscripting)."""
-    subscripted = double_sub = arith = iterated = False
-    str_methods = {"lower", "upper", "split", "join", "strip", "isalpha", "isdigit", "replace", "startswith", "endswith", "isalnum"}
+    subscripted = double_sub = arith = iterated = mutated_seq = False
+    str_methods = {"lower", "upper", "split", "join", "strip", "isalpha", "isdigit", "replace", "startswith", "endswith", "isalnum", "isspace"}
     list_methods = {"append", "sort", "pop", "extend", "insert", "index", "count", "remove"}
     dict_methods = {"items", "keys", "values", "get"}
+    plural_str_names = {"words", "strs", "strings", "lines", "tokens", "names", "sentences"}
+
+    str_vars = set()
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+            if isinstance(n.value, ast.Constant) and isinstance(n.value.value, str):
+                str_vars.add(n.targets[0].id)
+        if isinstance(n, ast.Assign) and any(isinstance(t, ast.Subscript) and is_name(t.value, p) for t in n.targets):
+            mutated_seq = True
+
+    elem_targets = set()
+    nested_elem_iter = False
+    str_elem_use = False
     for n in ast.walk(fn):
         if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Subscript) and is_name(n.value.value, p):
             double_sub = True
@@ -1862,6 +1879,8 @@ def _usage_tag(fn, p):
             if n.func.attr in str_methods:
                 return "str"
             if n.func.attr in list_methods:
+                if n.func.attr in ("append", "sort", "pop", "extend", "insert", "remove"):
+                    mutated_seq = True
                 return "list"
             if n.func.attr in dict_methods:
                 return "dict"
@@ -1878,15 +1897,53 @@ def _usage_tag(fn, p):
             iterated = True
         if isinstance(n, ast.For) and is_name(n.iter, p):
             iterated = True
+            if isinstance(n.target, ast.Name):
+                sub_nm = n.target.id
+                elem_targets.add(sub_nm)
+                for inner in ast.walk(ast.Module(body=n.body, type_ignores=[])):
+                    if isinstance(inner, ast.For) and is_name(inner.iter, sub_nm):
+                        nested_elem_iter = True
+                    elif isinstance(inner, ast.comprehension) and is_name(inner.iter, sub_nm):
+                        nested_elem_iter = True
+                    elif isinstance(inner, ast.Call) and call_name(inner) in ("sum", "max", "min") and inner.args and is_name(inner.args[0], sub_nm):
+                        nested_elem_iter = True
+        if isinstance(n, ast.Call) and call_name(n) == ".from_iterable" and n.args and is_name(n.args[0], p):
+            nested_elem_iter = True
+        if isinstance(n, ast.comprehension) and is_name(n.iter, p):
+            iterated = True
+            if isinstance(n.target, ast.Name):
+                elem_targets.add(n.target.id)
+        if isinstance(n, ast.Compare) and any(isinstance(op, (ast.In, ast.NotIn)) and is_name(cmp, p) for op, cmp in zip(n.ops, n.comparators)):
+            iterated = True
         if isinstance(n, ast.Call) and is_name(n.func, "range") and any(is_name(a, p) for a in n.args):
             arith = True
         if isinstance(n, ast.BinOp) and (is_name(n.left, p) or is_name(n.right, p)) and isinstance(n.op, (ast.Mod, ast.FloorDiv, ast.Pow, ast.Sub, ast.Mult)):
             arith = True
         if isinstance(n, ast.Compare) and is_name(n.left, p) and all(is_const_int(c) for c in n.comparators):
             arith = True
-    if double_sub:
+
+    if elem_targets and not mutated_seq:
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Call) and is_name(n.func, "ord") and n.args and isinstance(n.args[0], ast.Name) and n.args[0].id in elem_targets:
+                str_elem_use = True
+            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name) \
+                    and n.func.value.id in elem_targets and n.func.attr in str_methods:
+                str_elem_use = True
+            elif isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add):
+                nms = node_names(n)
+                if (nms & elem_targets) and ((nms & str_vars) or (isinstance(n.left, ast.Constant) and isinstance(n.left.value, str)) or (isinstance(n.right, ast.Constant) and isinstance(n.right.value, str))):
+                    str_elem_use = True
+            elif isinstance(n, ast.AugAssign) and isinstance(n.op, ast.Add) and isinstance(n.target, ast.Name) and n.target.id in str_vars:
+                if node_names(n.value) & elem_targets:
+                    str_elem_use = True
+
+    if double_sub or (nested_elem_iter and not str_elem_use and p.lower() not in plural_str_names):
         return "matrix"
+    if str_elem_use and not mutated_seq:
+        return "strlist" if p.lower() in plural_str_names else "str"
     if subscripted or iterated:
+        if p.lower() in plural_str_names and not mutated_seq:
+            return "strlist"
         return "list"
     if arith:
         return "int"
@@ -1897,11 +1954,22 @@ def shape_hints(fn):
     """Per-argument shape refinements used by the generator: matrix / pairs / dictlists / pairsdict."""
     params = [a.arg for a in fn.args.args]
     shapes = {p: None for p in params}
+    plural_str_names = {"words", "strs", "strings", "lines", "tokens", "names", "sentences"}
     for n in ast.walk(fn):
         if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Subscript) and is_name(n.value.value) and n.value.value.id in shapes:
             shapes[n.value.value.id] = "matrix"
-        if isinstance(n, ast.For) and isinstance(n.iter, ast.Name) and isinstance(n.target, ast.Tuple) and len(n.target.elts) == 2 and n.iter.id in shapes:
-            shapes[n.iter.id] = "pairs"
+        if isinstance(n, ast.For) and isinstance(n.iter, ast.Name) and n.iter.id in shapes and n.iter.id.lower() not in plural_str_names:
+            if isinstance(n.target, ast.Tuple) and len(n.target.elts) == 2:
+                shapes[n.iter.id] = "pairs"
+            elif isinstance(n.target, ast.Name):
+                sub_nm = n.target.id
+                if any((isinstance(inner, ast.For) and is_name(inner.iter, sub_nm))
+                       or (isinstance(inner, ast.comprehension) and is_name(inner.iter, sub_nm))
+                       or (isinstance(inner, ast.Call) and call_name(inner) in ("sum", "max", "min") and inner.args and is_name(inner.args[0], sub_nm))
+                       for inner in ast.walk(ast.Module(body=n.body, type_ignores=[]))):
+                    shapes[n.iter.id] = "matrix"
+        if isinstance(n, ast.Call) and call_name(n) == ".from_iterable" and n.args and isinstance(n.args[0], ast.Name) and n.args[0].id in shapes and n.args[0].id.lower() not in plural_str_names:
+            shapes[n.args[0].id] = "matrix"
         if isinstance(n, ast.For) and isinstance(n.iter, ast.Subscript) and is_name(n.iter.value) and n.iter.value.id in shapes \
                 and isinstance(n.target, ast.Tuple):
             shapes[n.iter.value.id] = "pairsdict"
@@ -2574,8 +2642,14 @@ def bench_changed(orig_src, new_src, changed, fn_types, hints, sizes_by_fn, budg
                         rows[name] = {"error": "time budget"}
                         continue
                     left = max(0.2, budget - (time.perf_counter() - t_fn))
-                    aa = bench_pair(fa, fa2, argsets, rounds=7, ns_a=na, ns_b=naa, budget=left * 0.7)
-                    rows[name] = {"n": size, **row, "aa": aa, "aa_dev": abs((aa.get("ratio") or 1.0) - 1.0)}
+                    aa = bench_pair(fa, fa2, argsets, rounds=9, ns_a=na, ns_b=naa, budget=left * 0.7)
+                    aa_dev = abs((aa.get("ratio") or 1.0) - 1.0)
+                    if aa_dev > 0.045:
+                        aa2 = bench_pair(fa, fa2, argsets, rounds=15, ns_a=na, ns_b=naa, budget=0.35)
+                        if aa2.get("ratio") is not None:
+                            aa = aa2
+                            aa_dev = abs((aa.get("ratio") or 1.0) - 1.0)
+                    rows[name] = {"n": size, **row, "aa": aa, "aa_dev": aa_dev}
                 except _Deadline:
                     rows[name] = {"error": "time budget"}
                 except Exception as e:  # noqa
