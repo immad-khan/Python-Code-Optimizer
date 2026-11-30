@@ -394,19 +394,20 @@ _NEURAL_WEIGHTS_B64 = (
 
 _C_KERNELS_NN = frozenset({
     "sum", "max", "min", "any", "all", "sorted", "set", "frozenset",
-    "Counter", "deque", "lru_cache", "bisect_left", "bisect_right",
+    "Counter", "deque", "lru_cache", "bisect_left", "bisect_right", "map",
 })
 _C_METHODS_NN = frozenset({
     "count", "find", "rfind", "index", "lstrip", "rstrip", "strip", "replace", "join",
+    "factorial", "perm", "gcd", "isqrt", "fromkeys", "from_iterable", "sort", "most_common",
 })
 _RULE_FAMILIES_NN = (
     frozenset({"algo"}),
     frozenset({"pairs", "count_diff"}),
     frozenset({"prefix_sum", "sliding_window", "sliding_window_loop", "sliding_extrema"}),
     frozenset({"sort"}),
-    frozenset({"memo"}),
-    frozenset({"closed_form", "prime"}),
-    frozenset({"membership", "shadow_set", "nested_eq", "counter"}),
+    frozenset({"memo", "dp_rolling"}),
+    frozenset({"closed_form", "prime", "gcd", "divisor"}),
+    frozenset({"membership", "shadow_set", "nested_eq", "counter", "order_dedup"}),
     frozenset({"deque", "reverse_build"}),
     frozenset({"hoist"}),
     frozenset({"inline_helper"}),
@@ -520,6 +521,14 @@ def _nn_ast_profile(tree, fn_name, analyzer=None):
                             list_mem_in_loops += 1
             elif isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add):
                 str_concat_in_loops += 1
+
+        if isinstance(node, ast.If) and node.orelse and _is_guard_test(node.test):
+            for ch in node.body:
+                _walk(ch, next_depth)
+            return
+        if isinstance(node, ast.IfExp) and _is_guard_test(node.test):
+            _walk(node.body, next_depth)
+            return
 
         for ch in ast.iter_child_nodes(node):
             if in_generated_fallback(ch):
@@ -811,7 +820,8 @@ def optimize(source, fn_types, program_stdout, program_fast, hints=None, stdin="
             }]
             phase_non_applied = []
 
-            for _step in range(16):
+            max_steps = max(20, 3 * max(1, len(fn_types)))
+            for _step in range(max_steps):
                 next_beam = []
                 expanded_any = False
 
@@ -1135,6 +1145,21 @@ def _variant_cost(self, fn, node, take_true):
         set_parents(mod)
         if isinstance(n2, ast.IfExp):
             _replace_node(mod, n2, n2.body if take_true else n2.orelse)
+            set_parents(mod)
+            if take_true:
+                while True:
+                    sib = next(
+                        (s for s in ast.walk(mod)
+                         if isinstance(s, ast.IfExp) and isinstance(s.test, ast.Compare)
+                         and len(s.test.ops) == 1 and isinstance(s.test.ops[0], ast.IsNot)
+                         and isinstance(s.test.left, ast.Name) and s.test.left.id in self.set_like
+                         and isinstance(s.test.comparators[0], ast.Constant) and s.test.comparators[0].value is None),
+                        None,
+                    )
+                    if sib is None:
+                        break
+                    _replace_node(mod, sib, sib.body)
+                    set_parents(mod)
         else:
             _splice_stmts(n2, n2.body if take_true else n2.orelse)
         set_parents(mod)
@@ -1178,11 +1203,19 @@ def _conditional_costs(self, fn):
             cur = getattr(cur, "_parent", None)
 
     param_derived = set()
-    param_ids = params
-    for n in ast.walk(fn):
-        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
-            if any(isinstance(x, ast.Name) and x.id in param_ids for x in ast.walk(n.value)):
-                param_derived.add(n.targets[0].id)
+    assign_pairs = [
+        (n.targets[0].id, {x.id for x in ast.walk(n.value) if isinstance(x, ast.Name)})
+        for n in ast.walk(fn)
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
+    ]
+    changed_pd = True
+    while changed_pd:
+        changed_pd = False
+        known_ids = params | param_derived
+        for tgt_id, rhs_ids in assign_pairs:
+            if tgt_id not in param_derived and (rhs_ids & known_ids):
+                param_derived.add(tgt_id)
+                changed_pd = True
     # local defined as `X = expr if G else None`  ->  `X is not None` means G
     local_guard = {}
     for n in ast.walk(fn):
@@ -1209,6 +1242,8 @@ def _conditional_costs(self, fn):
             continue
         if not isinstance(n.test, (ast.Compare, ast.BoolOp, ast.UnaryOp, ast.Call)):
             continue        # guards may be a bare call: isinstance(x, (list, tuple)) / all(...)
+        if isinstance(n.test, ast.Call) and is_name(n.test.func, "range"):
+            continue        # trivial empty-range boundary check (e.g., `... if range(...) else 1`)
         collect_loop_targets(n)
         names = free_names(n.test) - loop_vars - _BUILTIN_NAMES
         unknown = {x for x in names if x not in params and x not in param_derived}
@@ -1250,9 +1285,13 @@ def consistency_check(static, static2, target, speed, fit_o, fit_p):
     if not speed:
         return {"status": "n/a", "message": "no measurement to compare against"}
     big = speed[-1]["speedup"] or 0
-    ro = static.get("overall_rank", _rank_of(static.get("overall")))
-    rp = static2.get("overall_rank", _rank_of(static2.get("overall")))
-    f2 = next((f for f in static2["functions"] if f["name"] == target), None) or {}
+    f1 = next((f for f in static.get("functions", []) if f["name"] == target), None)
+    f2 = next((f for f in static2.get("functions", []) if f["name"] == target), None)
+    t1_lbl = f1.get("time") if f1 else static.get("overall")
+    t2_lbl = f2.get("time") if f2 else static2.get("overall")
+    ro = _rank_of(t1_lbl) if f1 else static.get("overall_rank", _rank_of(t1_lbl))
+    rp = _rank_of(t2_lbl) if f2 else static2.get("overall_rank", _rank_of(t2_lbl))
+    f2 = f2 or {}
     cond = f2.get("conditional") or []
     if cond:
         c0 = cond[0]
@@ -1262,14 +1301,14 @@ def consistency_check(static, static2, target, speed, fit_o, fit_p):
     if big and big > 5 and rp >= ro:
         if ro == rp and ro <= 11:
             return {"status": "agree",
-                    "message": (f"measured {big:.1f}× constant-factor speedup within {static2.get('overall')} "
+                    "message": (f"measured {big:.1f}× constant-factor speedup within {t2_lbl} "
                                 "(Python loop pushed down to C-level primitives)")}
         return {"status": "static_mismatch",
-                "message": (f"measured {big:.1f}× faster while the static class is unchanged ({static.get('overall')} → {static2.get('overall')}); "
+                "message": (f"measured {big:.1f}× faster while the static class is unchanged ({t1_lbl} → {t2_lbl}); "
                             "a fallback branch keeps the worst case, so the class is right and the speed-up is input-dependent")}
     if big and big < 1.15 and rp < ro:
         return {"status": "static_over_optimistic",
-                "message": (f"static class improves {static.get('overall')} → {static2.get('overall')} but the measured speed-up is only {big:.2f}×; "
+                "message": (f"static class improves {t1_lbl} → {t2_lbl} but the measured speed-up is only {big:.2f}×; "
                             "the static claim is unconfirmed at this input size")}
     return {"status": "agree", "message": "static class and measurement are consistent"}
 

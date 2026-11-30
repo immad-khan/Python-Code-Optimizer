@@ -21,6 +21,10 @@ RULES = [
     {"id": "pairs", "layer": "algorithm", "name": "Pair search → hash", "desc": "Two-sum, duplicate detection, pair counting."},
     {"id": "memo", "layer": "algorithm", "name": "Memoization", "desc": "Overlapping recursion → lru_cache."},
     {"id": "prime", "layer": "algorithm", "name": "√n trial division", "desc": "Primality loops."},
+    {"id": "divisor", "layer": "algorithm", "name": "Divisor loop → O(√n) paired trial division", "desc": "Divisor count, divisor sum, proper-divisor sum, and divisor list → O(√n) `math.isqrt` pairing."},
+    {"id": "gcd", "layer": "algorithm", "name": "Divisor scan / subtractive Euclid → math.gcd", "desc": "Upward/downward common-divisor loops and subtractive Euclidean loops → O(log n) C `math.gcd`."},
+    {"id": "order_dedup", "layer": "algorithm", "name": "Order-preserving dedupe & intersection → dict.fromkeys", "desc": "`x not in res` / `x in b and x not in res` → O(n) C `dict.fromkeys` + `set`."},
+    {"id": "dp_rolling", "layer": "algorithm", "name": "1D DP tabulation → O(log n) recurrence / O(1)-space scalars", "desc": "2-term linear recurrences → O(log n) fast doubling / matrix exponentiation; general 2-state 1D DP → O(1)-space rolling scalars."},
     {"id": "membership", "layer": "algorithm", "name": "List membership → set", "desc": "`x in list` inside loops."},
     {"id": "shadow_set", "layer": "algorithm", "name": "Shadow set", "desc": "Order-preserving dedupe."},
     {"id": "counter", "layer": "algorithm", "name": "count() in loop → Counter", "desc": "Frequency lookups."},
@@ -1539,7 +1543,7 @@ def _is_guard_test(test):
 
 
 def in_generated_fallback(node, _root=None):
-    """True if `node` sits inside the `orelse` of an If whose test is an engine-generated guard."""
+    """True if `node` sits inside the `orelse` of an If or IfExp whose test is an engine-generated guard."""
     cur = getattr(node, "_parent", None)
     hops = 0
     while cur is not None and hops < 400:
@@ -1548,6 +1552,9 @@ def in_generated_fallback(node, _root=None):
             for st in cur.orelse:
                 if any(st is node for node in [st]) or _contains(st, node):
                     return True
+        elif isinstance(cur, ast.IfExp) and _is_guard_test(cur.test):
+            if cur.orelse is node or _contains(cur.orelse, node):
+                return True
         cur = getattr(cur, "_parent", None)
     return False
 
@@ -2284,6 +2291,653 @@ def t_linear_scan(tree):
                                     f"Linear index search → `{seq}.find()` / `{seq}.index()`",
                                     f"C-level `.find()` (on `str`) and `.index()` (on `list`/`tuple`) scan memory directly without per-element Python loop overhead.",
                                     fn.name if fn else "<module>", _stmts_src([s0, s1]), _stmts_src([guarded]), kind="constant")))
+                                continue
+                    # ---- 4) Index-based linear max / min: `best = seq[0]; for i in range([1,] len(seq)): if seq[i] > best: best = seq[i]`
+                    if (isinstance(s0, ast.Assign) and len(s0.targets) == 1 and isinstance(s0.targets[0], ast.Name)
+                            and isinstance(s0.value, ast.Subscript) and isinstance(s0.value.value, ast.Name)
+                            and is_const_int(s0.value.slice) and s0.value.slice.value == 0
+                            and isinstance(s1, ast.For) and isinstance(s1.target, ast.Name) and not s1.orelse
+                            and isinstance(s1.iter, ast.Call) and is_name(s1.iter.func, "range") and 1 <= len(s1.iter.args) <= 2 and not s1.iter.keywords
+                            and len(s1.body) == 1 and isinstance(s1.body[0], ast.If) and not s1.body[0].orelse
+                            and len(s1.body[0].body) == 1 and isinstance(s1.body[0].body[0], ast.Assign)):
+                        best = s0.targets[0].id
+                        seq = s0.value.value.id
+                        idx_v = s1.target.id
+                        r_lo = 0 if len(s1.iter.args) == 1 else (s1.iter.args[0].value if is_const_int(s1.iter.args[0]) else None)
+                        r_seq = _len_target(s1.iter.args[-1], alias)
+                        upd = s1.body[0].body[0]
+                        t_cmp = s1.body[0].test
+                        if (r_lo in (0, 1) and r_seq == seq and len({best, seq, idx_v}) == 3
+                                and not _names_used_after(scope, [s0, s1], {idx_v})
+                                and len(upd.targets) == 1 and is_name(upd.targets[0], best)
+                                and isinstance(upd.value, ast.Subscript) and is_name(upd.value.value, seq) and is_name(upd.value.slice, idx_v)
+                                and isinstance(t_cmp, ast.Compare) and len(t_cmp.ops) == 1):
+                            op, L, R = t_cmp.ops[0], t_cmp.left, t_cmp.comparators[0]
+                            l_sub = isinstance(L, ast.Subscript) and is_name(L.value, seq) and is_name(L.slice, idx_v)
+                            r_sub = isinstance(R, ast.Subscript) and is_name(R.value, seq) and is_name(R.slice, idx_v)
+                            which = None
+                            if (l_sub and is_name(R, best) and isinstance(op, ast.Gt)) or (is_name(L, best) and r_sub and isinstance(op, ast.Lt)):
+                                which = "max"
+                            elif (l_sub and is_name(R, best) and isinstance(op, ast.Lt)) or (is_name(L, best) and r_sub and isinstance(op, ast.Gt)):
+                                which = "min"
+                            if which is not None:
+                                cmp_sym = ">" if which == "max" else "<"
+                                rhs_expr = (f"{which}({seq}) if {seq} else {seq}[0]" if r_lo == 1
+                                            else f"({which}({seq}) if len({seq}) > 1 else ({seq}[0] if not ({seq}[0] {cmp_sym} {seq}[0]) else {seq}[0])) if {seq} else {seq}[0]")
+                                guarded = ast.fix_missing_locations(ast.If(
+                                    test=ast.parse(f"isinstance({seq}, (list, tuple, str))", mode="eval").body,
+                                    body=ast.parse(f"{best} = {rhs_expr}").body,
+                                    orelse=[copy.deepcopy(s0), copy.deepcopy(s1)],
+                                ))
+                                changes.append(("replace_pair", fn.name if fn else None, (stmts, k, guarded), Change(
+                                    f"Index-based scan → `{which}({seq})`",
+                                    f"Built-in `{which}()` scans `{seq}` in C without Python index/subscript loop dispatch.",
+                                    fn.name if fn else "<module>", _stmts_src([s0, s1]), _stmts_src([guarded]), kind="constant")))
+                                continue
+                    # ---- 5) Early-return linear membership / predicate scan: `for x in seq: if x == val: return True` + `return False`
+                    if (isinstance(s0, ast.For) and isinstance(s0.target, ast.Name) and isinstance(s0.iter, ast.Name) and not s0.orelse
+                            and len(s0.body) == 1 and isinstance(s0.body[0], ast.If) and not s0.body[0].orelse
+                            and len(s0.body[0].body) == 1 and isinstance(s0.body[0].body[0], ast.Return)
+                            and isinstance(s1, ast.Return)
+                            and isinstance(s0.body[0].body[0].value, ast.Constant) and isinstance(s1.value, ast.Constant)
+                            and type(s0.body[0].body[0].value.value) is bool and type(s1.value.value) is bool
+                            and s0.body[0].body[0].value.value != s1.value.value):
+                        x = s0.target.id
+                        seq = s0.iter.id
+                        ret_early = s0.body[0].body[0].value.value
+                        t_cmp = s0.body[0].test
+                        if x != seq and _pure(t_cmp):
+                            # Equality membership `x == val`
+                            val_node = None
+                            if isinstance(t_cmp, ast.Compare) and len(t_cmp.ops) == 1 and isinstance(t_cmp.ops[0], ast.Eq):
+                                L, R = t_cmp.left, t_cmp.comparators[0]
+                                val_node = R if is_name(L, x) else (L if is_name(R, x) else None)
+                            if val_node is not None and not (node_names(val_node) & {x, seq}):
+                                vsrc = ast.unparse(val_node)
+                                expr_in = f"{vsrc} in {seq}" if ret_early else f"{vsrc} not in {seq}"
+                                guard_src = (
+                                    f"(isinstance({seq}, str) and isinstance({vsrc}, str) and len({vsrc}) == 1) or "
+                                    f"(isinstance({seq}, (list, tuple, set, frozenset, dict)) and isinstance({vsrc}, (int, float, str, bytes, bool, type(None))) and ({vsrc} == {vsrc}))"
+                                )
+                                guarded = ast.fix_missing_locations(ast.If(
+                                    test=ast.parse(guard_src, mode="eval").body,
+                                    body=ast.parse(f"return {expr_in}").body,
+                                    orelse=[copy.deepcopy(s0), copy.deepcopy(s1)],
+                                ))
+                                changes.append(("replace_pair", fn.name if fn else None, (stmts, k, guarded), Change(
+                                    f"Linear membership scan → `{expr_in}`",
+                                    f"Python's `in` operator scans `{seq}` in C without bytecode loop overhead.",
+                                    fn.name if fn else "<module>", _stmts_src([s0, s1]), _stmts_src([guarded]), kind="constant")))
+                                continue
+    return changes
+
+
+def _match_divides_zero(cmp_node, d_name):
+    """If `cmp_node` is `a % d == 0` or `0 == a % d` for `Name(a)`, return `a`."""
+    if not (isinstance(cmp_node, ast.Compare) and len(cmp_node.ops) == 1 and isinstance(cmp_node.ops[0], ast.Eq)):
+        return None
+    L, R = cmp_node.left, cmp_node.comparators[0]
+    mod_node = L if (is_const_int(R) and R.value == 0) else (R if (is_const_int(L) and L.value == 0) else None)
+    if isinstance(mod_node, ast.BinOp) and isinstance(mod_node.op, ast.Mod) and isinstance(mod_node.left, ast.Name) and is_name(mod_node.right, d_name):
+        return mod_node.left.id
+    return None
+
+
+def _match_both_divide(test_node, d_name):
+    """Match `(a % d == 0) and (b % d == 0)` -> `(a, b)`."""
+    if not (isinstance(test_node, ast.BoolOp) and isinstance(test_node.op, ast.And) and len(test_node.values) == 2):
+        return None
+    a = _match_divides_zero(test_node.values[0], d_name)
+    b = _match_divides_zero(test_node.values[1], d_name)
+    if a and b and a != b and d_name not in (a, b):
+        return a, b
+    return None
+
+
+def _is_min_pair_call(node, a, b, plus_one=False):
+    target = node
+    if plus_one:
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            if is_const_int(node.right) and node.right.value == 1:
+                target = node.left
+            elif is_const_int(node.left) and node.left.value == 1:
+                target = node.right
+            else:
+                return False
+        else:
+            return False
+    if isinstance(target, ast.Call) and is_name(target.func, "min") and len(target.args) == 2 and not target.keywords:
+        if all(isinstance(x, ast.Name) for x in target.args):
+            return {target.args[0].id, target.args[1].id} == {a, b}
+    return False
+
+
+def _match_sub_assign(stmt):
+    """Match `x -= y` or `x = x - y` -> `(x, y)`."""
+    if isinstance(stmt, ast.AugAssign) and isinstance(stmt.op, ast.Sub) and isinstance(stmt.target, ast.Name) and isinstance(stmt.value, ast.Name):
+        return stmt.target.id, stmt.value.id
+    if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
+            and isinstance(stmt.value, ast.BinOp) and isinstance(stmt.value.op, ast.Sub)
+            and is_name(stmt.value.left, stmt.targets[0].id) and isinstance(stmt.value.right, ast.Name)):
+        return stmt.targets[0].id, stmt.value.right.id
+    return None
+
+
+def t_gcd_reduction(tree):
+    """Rewrite brute-force divisor scans (upward/downward) and subtractive Euclidean loops into C `math.gcd(a, b)`."""
+    changes = []
+    for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        fn = scope if isinstance(scope, ast.FunctionDef) else None
+        for _, stmts in iter_stmt_lists(scope):
+            if stmts and _enclosing_function(stmts[0]) is not fn:
+                continue
+            for k, s0 in enumerate(stmts):
+                if in_generated_fallback(s0):
+                    continue
+                # Form 1: `best = 1; for d in range(1|2, min(a, b) + 1): if a % d == 0 and b % d == 0: best = d`
+                if k + 1 < len(stmts):
+                    s1 = stmts[k + 1]
+                    if (isinstance(s0, ast.Assign) and len(s0.targets) == 1 and isinstance(s0.targets[0], ast.Name)
+                            and is_const_int(s0.value) and s0.value.value in (0, 1)
+                            and isinstance(s1, ast.For) and isinstance(s1.target, ast.Name) and not s1.orelse
+                            and isinstance(s1.iter, ast.Call) and is_name(s1.iter.func, "range") and len(s1.iter.args) == 2 and not s1.iter.keywords
+                            and len(s1.body) == 1 and isinstance(s1.body[0], ast.If) and not s1.body[0].orelse
+                            and len(s1.body[0].body) == 1 and isinstance(s1.body[0].body[0], ast.Assign)):
+                        best = s0.targets[0].id
+                        init_v = s0.value.value
+                        d = s1.target.id
+                        lo_arg, hi_arg = s1.iter.args
+                        upd = s1.body[0].body[0]
+                        pair = _match_both_divide(s1.body[0].test, d)
+                        after_names = set().union(*(node_names(st) for st in stmts[k + 2:])) if k + 2 < len(stmts) else set()
+                        if (pair and is_const_int(lo_arg) and (lo_arg.value == 1 or (lo_arg.value == 2 and init_v == 1))
+                                and _is_min_pair_call(hi_arg, pair[0], pair[1], plus_one=True)
+                                and len(upd.targets) == 1 and is_name(upd.targets[0], best) and is_name(upd.value, d)
+                                and best not in {pair[0], pair[1], d} and d not in after_names):
+                            a, b = pair
+                            guarded = ast.fix_missing_locations(ast.If(
+                                test=ast.parse(f"type({a}) is int and type({b}) is int and {a} > 0 and {b} > 0", mode="eval").body,
+                                body=ast.parse(f"{best} = math.gcd({a}, {b})").body,
+                                orelse=[copy.deepcopy(s0), copy.deepcopy(s1)],
+                            ))
+                            changes.append(("replace_region", fn.name if fn else None, (stmts, k, 2, [guarded], ["math"]), Change(
+                                f"Brute-force divisor scan → `math.gcd({a}, {b})`",
+                                f"Testing every divisor up to `min({a}, {b})` is O(n). CPython's binary/Lehmer `math.gcd` computes the greatest common divisor in O(log(min({a}, {b}))).",
+                                fn.name if fn else "<module>", _stmts_src([s0, s1]), ast.unparse(guarded))))
+                            break
+
+                # Form 2: `for d in range(min(a, b), 0, -1): if a % d == 0 and b % d == 0: return d`
+                if (isinstance(s0, ast.For) and isinstance(s0.target, ast.Name) and not s0.orelse
+                        and isinstance(s0.iter, ast.Call) and is_name(s0.iter.func, "range") and len(s0.iter.args) == 3 and not s0.iter.keywords
+                        and len(s0.body) == 1 and isinstance(s0.body[0], ast.If) and not s0.body[0].orelse
+                        and len(s0.body[0].body) == 1 and isinstance(s0.body[0].body[0], ast.Return)):
+                    d = s0.target.id
+                    hi_arg, stop_arg, step_arg = s0.iter.args
+                    step_neg1 = (isinstance(step_arg, ast.UnaryOp) and isinstance(step_arg.op, ast.USub) and is_const_int(step_arg.operand) and step_arg.operand.value == 1) or (is_const_int(step_arg) and step_arg.value == -1)
+                    pair = _match_both_divide(s0.body[0].test, d)
+                    if pair and step_neg1 and is_const_int(stop_arg) and stop_arg.value == 0 and _is_min_pair_call(hi_arg, pair[0], pair[1], plus_one=False) and is_name(s0.body[0].body[0].value, d):
+                        a, b = pair
+                        guarded = ast.fix_missing_locations(ast.If(
+                            test=ast.parse(f"type({a}) is int and type({b}) is int and {a} > 0 and {b} > 0", mode="eval").body,
+                            body=ast.parse(f"return math.gcd({a}, {b})").body,
+                            orelse=[copy.deepcopy(s0)],
+                        ))
+                        changes.append(("replace_region", fn.name if fn else None, (stmts, k, 1, [guarded], ["math"]), Change(
+                            f"Downward divisor scan → `math.gcd({a}, {b})`",
+                            f"Scanning downward from `min({a}, {b})` takes O(n) in the coprime case; `math.gcd` runs in O(log(min({a}, {b}))) in C.",
+                            fn.name if fn else "<module>", ast.unparse(s0), ast.unparse(guarded))))
+                        break
+
+                # Form 3: Subtractive Euclidean `while a != b: if a > b: a -= b else: b -= a`
+                if (isinstance(s0, ast.While) and not s0.orelse and len(s0.body) == 1
+                        and isinstance(s0.test, ast.Compare) and len(s0.test.ops) == 1 and isinstance(s0.test.ops[0], ast.NotEq)
+                        and isinstance(s0.test.left, ast.Name) and isinstance(s0.test.comparators[0], ast.Name)
+                        and isinstance(s0.body[0], ast.If) and len(s0.body[0].body) == 1 and len(s0.body[0].orelse) == 1):
+                    u, v = s0.test.left.id, s0.test.comparators[0].id
+                    iff = s0.body[0]
+                    b_sub = _match_sub_assign(iff.body[0])
+                    e_sub = _match_sub_assign(iff.orelse[0])
+                    if u != v and b_sub and e_sub and isinstance(iff.test, ast.Compare) and len(iff.test.ops) == 1:
+                        cL, cOp, cR = iff.test.left, iff.test.ops[0], iff.test.comparators[0]
+                        valid_euclid = False
+                        if isinstance(cL, ast.Name) and isinstance(cR, ast.Name) and {cL.id, cR.id} == {u, v}:
+                            larger = cL.id if isinstance(cOp, ast.Gt) else (cR.id if isinstance(cOp, ast.Lt) else None)
+                            if larger is not None:
+                                smaller = v if larger == u else u
+                                if b_sub == (larger, smaller) and e_sub == (smaller, larger):
+                                    valid_euclid = True
+                        if valid_euclid:
+                            guarded = ast.fix_missing_locations(ast.If(
+                                test=ast.parse(f"type({u}) is int and type({v}) is int and {u} > 0 and {v} > 0", mode="eval").body,
+                                body=ast.parse(f"{u} = {v} = math.gcd({u}, {v})").body,
+                                orelse=[copy.deepcopy(s0)],
+                            ))
+                            changes.append(("replace_region", fn.name if fn else None, (stmts, k, 1, [guarded], ["math"]), Change(
+                                f"Subtractive Euclidean loop → `math.gcd({u}, {v})`",
+                                f"Repeated subtraction takes O(max({u}, {v})) steps on skewed inputs; `math.gcd` runs in O(log(min({u}, {v}))) in C.",
+                                fn.name if fn else "<module>", ast.unparse(s0), ast.unparse(guarded))))
+                            break
+    return changes
+
+
+def _match_in_or_not_in(node, elem_name):
+    """Return ('in'|'not_in', seq_name) if `node` tests `elem_name in seq` or `elem_name not in seq` / `not (elem_name in seq)`."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        sub = _match_in_or_not_in(node.operand, elem_name)
+        if sub is not None:
+            return ("not_in" if sub[0] == "in" else "in"), sub[1]
+    if isinstance(node, ast.Compare) and len(node.ops) == 1 and is_name(node.left, elem_name) and isinstance(node.comparators[0], ast.Name):
+        if isinstance(node.ops[0], ast.In):
+            return "in", node.comparators[0].id
+        if isinstance(node.ops[0], ast.NotIn):
+            return "not_in", node.comparators[0].id
+    return None
+
+
+def t_order_dedup(tree):
+    """Rewrite O(n²) order-preserving deduplication & deduplicated set intersection into O(n) `dict.fromkeys` + `set`."""
+    changes = []
+    for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        fn = scope if isinstance(scope, ast.FunctionDef) else None
+        for _, stmts in iter_stmt_lists(scope):
+            if stmts and _enclosing_function(stmts[0]) is not fn:
+                continue
+            for k in range(len(stmts) - 1):
+                s0, s1 = stmts[k], stmts[k + 1]
+                if in_generated_fallback(s0):
+                    continue
+                if not (isinstance(s0, ast.Assign) and len(s0.targets) == 1 and isinstance(s0.targets[0], ast.Name)
+                        and isinstance(s0.value, ast.List) and not s0.value.elts
+                        and isinstance(s1, ast.For) and isinstance(s1.target, ast.Name) and isinstance(s1.iter, ast.Name) and not s1.orelse
+                        and len(s1.body) == 1 and isinstance(s1.body[0], ast.If) and not s1.body[0].orelse
+                        and len(s1.body[0].body) == 1 and isinstance(s1.body[0].body[0], ast.Expr)
+                        and isinstance(s1.body[0].body[0].value, ast.Call)):
+                    continue
+                res = s0.targets[0].id
+                x = s1.target.id
+                a = s1.iter.id
+                call = s1.body[0].body[0].value
+                if not (call_name(call) == ".append" and is_name(call.func.value, res) and len(call.args) == 1 and is_name(call.args[0], x)):
+                    continue
+                after_names = set().union(*(node_names(st) for st in stmts[k + 2:])) if k + 2 < len(stmts) else set()
+                if len({res, x, a}) != 3 or x in after_names:
+                    continue
+                test = s1.body[0].test
+                # Form 1: `if x not in res: res.append(x)` -> `res = list(dict.fromkeys(a))`
+                m1 = _match_in_or_not_in(test, x)
+                if m1 == ("not_in", res):
+                    guard_src = (
+                        f"isinstance({a}, (list, tuple, str)) and "
+                        f"all(isinstance(_v, (int, str, bytes, bool)) or (isinstance(_v, float) and _v == _v) for _v in {a})"
+                    )
+                    guarded = ast.fix_missing_locations(ast.If(
+                        test=ast.parse(guard_src, mode="eval").body,
+                        body=ast.parse(f"{res} = list(dict.fromkeys({a}))").body,
+                        orelse=[copy.deepcopy(s0), copy.deepcopy(s1)],
+                    ))
+                    changes.append(("replace_region", fn.name if fn else None, (stmts, k, 2, [guarded], []), Change(
+                        f"Order-preserving deduplication → `list(dict.fromkeys({a}))`",
+                        f"`{x} not in {res}` scans `{res}` linearly on every iteration (O(n²)). `dict.fromkeys({a})` deduplicates in O(n) in C while preserving first-seen order.",
+                        fn.name if fn else "<module>", _stmts_src([s0, s1]), ast.unparse(guarded))))
+                    break
+                # Form 2: `if x in b and x not in res: res.append(x)` (intersection)
+                #      or `if x not in b and x not in res: res.append(x)` (difference)
+                if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And) and len(test.values) == 2:
+                    p0 = _match_in_or_not_in(test.values[0], x)
+                    p1 = _match_in_or_not_in(test.values[1], x)
+                    b = None
+                    b_mode = None
+                    if p0 and p1:
+                        if p1 == ("not_in", res) and p0[1] != res:
+                            b_mode, b = p0
+                        elif p0 == ("not_in", res) and p1[1] != res:
+                            b_mode, b = p1
+                    if b and b_mode in ("in", "not_in") and b not in {res, x}:
+                        used = _all_names(tree)
+                        b_set = _fresh(f"_{b}_set", used)
+                        xv = _fresh("_x", used)
+                        guard_src = (
+                            f"isinstance({a}, (list, tuple, str)) and isinstance({b}, (list, tuple, set, frozenset)) and "
+                            f"all(isinstance(_v, (int, str, bytes, bool)) or (isinstance(_v, float) and _v == _v) for _v in {a}) and "
+                            f"all(isinstance(_v, (int, str, bytes, bool)) or (isinstance(_v, float) and _v == _v) for _v in {b})"
+                        )
+                        op_str = "in" if b_mode == "in" else "not in"
+                        op_label = "intersection" if b_mode == "in" else "difference"
+                        fast_src = f"{b_set} = set({b})\n{res} = [{xv} for {xv} in dict.fromkeys({a}) if {xv} {op_str} {b_set}]"
+                        guarded = ast.fix_missing_locations(ast.If(
+                            test=ast.parse(guard_src, mode="eval").body,
+                            body=ast.parse(fast_src).body,
+                            orelse=[copy.deepcopy(s0), copy.deepcopy(s1)],
+                        ))
+                        changes.append(("replace_region", fn.name if fn else None, (stmts, k, 2, [guarded], []), Change(
+                            f"Order-preserving {op_label} → `dict.fromkeys({a})` + `set({b})`",
+                            f"Replaces O(n²) linear membership + deduplication scans with O(n) C hash-table deduplication and O(1) set lookup while preserving exact first-seen order.",
+                            fn.name if fn else "<module>", _stmts_src([s0, s1]), ast.unparse(guarded))))
+                        break
+    return changes
+
+
+def t_divisor_sqrt(tree):
+    """Rewrite O(n) single-integer divisor loops (`range(1, n + 1)` or `range(1, n)`) into O(√n) paired trial division via `math.isqrt(n)`."""
+    changes = []
+    for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        fn = scope if isinstance(scope, ast.FunctionDef) else None
+        for _, stmts in iter_stmt_lists(scope):
+            if stmts and _enclosing_function(stmts[0]) is not fn:
+                continue
+            for k in range(len(stmts) - 1):
+                s0, s1 = stmts[k], stmts[k + 1]
+                if in_generated_fallback(s0):
+                    continue
+                if not (isinstance(s0, ast.Assign) and len(s0.targets) == 1 and isinstance(s0.targets[0], ast.Name)
+                        and isinstance(s1, ast.For) and isinstance(s1.target, ast.Name) and not s1.orelse
+                        and isinstance(s1.iter, ast.Call) and is_name(s1.iter.func, "range")
+                        and len(s1.iter.args) == 2 and not s1.iter.keywords
+                        and len(s1.body) == 1 and isinstance(s1.body[0], ast.If) and not s1.body[0].orelse
+                        and len(s1.body[0].body) == 1):
+                    continue
+                acc = s0.targets[0].id
+                d = s1.target.id
+                lo_arg, hi_arg = s1.iter.args
+                if not (is_const_int(lo_arg) and lo_arg.value == 1):
+                    continue
+                n_var = _match_divides_zero(s1.body[0].test, d)
+                if not n_var or len({acc, d, n_var}) != 3:
+                    continue
+                after_names = set().union(*(node_names(st) for st in stmts[k + 2:])) if k + 2 < len(stmts) else set()
+                if d in after_names:
+                    continue
+                # Determine inclusive (`n + 1`) vs proper (`n`) divisor bound
+                inclusive = False
+                proper = False
+                if isinstance(hi_arg, ast.BinOp) and isinstance(hi_arg.op, ast.Add):
+                    if (is_name(hi_arg.left, n_var) and is_const_int(hi_arg.right) and hi_arg.right.value == 1) or (
+                        is_name(hi_arg.right, n_var) and is_const_int(hi_arg.left) and hi_arg.left.value == 1
+                    ):
+                        inclusive = True
+                elif is_name(hi_arg, n_var):
+                    proper = True
+                if not (inclusive or proper):
+                    continue
+
+                leaf = s1.body[0].body[0]
+                used = _all_names(tree)
+                dv = _fresh("_d", used)
+                fast_src = None
+                title = None
+                # 1) Numeric accumulation (`cnt = 0` / `total = 0`)
+                if is_const_int(s0.value) and s0.value.value == 0:
+                    _, u_op, u_rhs = _as_acc_update(leaf, expect_acc=acc)
+                    if isinstance(u_op, ast.Add) and u_rhs is not None:
+                        if inclusive and is_const_int(u_rhs) and u_rhs.value == 1:
+                            fast_src = (
+                                f"{acc} = 0\n"
+                                f"if {n_var} >= 1:\n"
+                                f"    for {dv} in range(1, math.isqrt({n_var}) + 1):\n"
+                                f"        if {n_var} % {dv} == 0:\n"
+                                f"            {acc} += 1 if {dv} * {dv} == {n_var} else 2"
+                            )
+                            title = f"Divisor count loop → O(√n) paired trial division"
+                        elif is_name(u_rhs, d):
+                            if inclusive:
+                                fast_src = (
+                                    f"{acc} = 0\n"
+                                    f"if {n_var} >= 1:\n"
+                                    f"    for {dv} in range(1, math.isqrt({n_var}) + 1):\n"
+                                    f"        if {n_var} % {dv} == 0:\n"
+                                    f"            {acc} += {dv} if {dv} * {dv} == {n_var} else {dv} + {n_var} // {dv}"
+                                )
+                                title = f"Divisor sum loop → O(√n) paired trial division"
+                            else:
+                                fast_src = (
+                                    f"{acc} = 0\n"
+                                    f"if {n_var} >= 2:\n"
+                                    f"    for {dv} in range(1, math.isqrt({n_var}) + 1):\n"
+                                    f"        if {n_var} % {dv} == 0:\n"
+                                    f"            {acc} += {dv} if {dv} * {dv} == {n_var} else {dv} + {n_var} // {dv}\n"
+                                    f"    {acc} -= {n_var}"
+                                )
+                                title = f"Proper-divisor sum loop → O(√n) paired trial division"
+                # 2) Sorted divisor list (`divs = []; ... divs.append(d)`)
+                elif (inclusive and isinstance(s0.value, ast.List) and not s0.value.elts
+                      and isinstance(leaf, ast.Expr) and isinstance(leaf.value, ast.Call)
+                      and call_name(leaf.value) == ".append" and is_name(leaf.value.func.value, acc)
+                      and len(leaf.value.args) == 1 and is_name(leaf.value.args[0], d)):
+                    lo_v = _fresh("_lo", used)
+                    hi_v = _fresh("_hi", used)
+                    fast_src = (
+                        f"if {n_var} <= 0:\n"
+                        f"    {acc} = []\n"
+                        f"else:\n"
+                        f"    {lo_v}, {hi_v} = [], []\n"
+                        f"    for {dv} in range(1, math.isqrt({n_var}) + 1):\n"
+                        f"        if {n_var} % {dv} == 0:\n"
+                        f"            {lo_v}.append({dv})\n"
+                        f"            if {dv} * {dv} != {n_var}:\n"
+                        f"                {hi_v}.append({n_var} // {dv})\n"
+                        f"    {acc} = {lo_v} + {hi_v}[::-1]"
+                    )
+                    title = f"Divisor enumeration loop → O(√n) paired trial division"
+
+                if fast_src is not None:
+                    guarded = ast.fix_missing_locations(ast.If(
+                        test=ast.parse(f"type({n_var}) is int", mode="eval").body,
+                        body=ast.parse(fast_src).body,
+                        orelse=[copy.deepcopy(s0), copy.deepcopy(s1)],
+                    ))
+                    changes.append(("replace_region", fn.name if fn else None, (stmts, k, 2, [guarded], ["math"]), Change(
+                        title,
+                        f"Divisors of `{n_var}` occur in complementary pairs `(d, {n_var} // d)` around `√{n_var}`, reducing O(n) trial division to O(√n).",
+                        fn.name if fn else "<module>", _stmts_src([s0, s1]), ast.unparse(guarded))))
+                    break
+    return changes
+
+
+def _extract_dp_step(expr, dp_name, i_name, var_m1, var_m2):
+    """Rewrite `dp[i - 1]`/`dp[-1]` -> `var_m1` and `dp[i - 2]`/`dp[-2]` -> `var_m2`.
+    Returns (rewritten_ast, ok_bool)."""
+    state = {"ok": True, "used_dp": False}
+    s_m1 = {f"{i_name}-1", "-1"}
+    s_m2 = {f"{i_name}-2", "-2"}
+
+    class _Sub(ast.NodeTransformer):
+        def visit_Subscript(self, node):
+            if isinstance(node.value, ast.Name) and node.value.id == dp_name:
+                sl = ast.unparse(node.slice).replace(" ", "")
+                state["used_dp"] = True
+                if sl in s_m1:
+                    return ast.Name(id=var_m1, ctx=ast.Load())
+                if sl in s_m2:
+                    return ast.Name(id=var_m2, ctx=ast.Load())
+                state["ok"] = False
+                return node
+            return self.generic_visit(node)
+
+    out = _Sub().visit(copy.deepcopy(expr))
+    if not state["ok"] or not state["used_dp"] or dp_name in node_names(out):
+        return None, False
+    return out, True
+
+
+def _linear_recurrence_2term(rewritten_expr, var_m1, var_m2):
+    """If `rewritten_expr` is `c1 * var_m1 + c2 * var_m2` (or sum/difference) with integer constants `(c1, c2)`
+    and no other free variables, return `(c1, c2)` else None."""
+    free = node_names(rewritten_expr)
+    if not (free <= {var_m1, var_m2}):
+        return None
+
+    def _term_coeff(node):
+        if is_name(node, var_m1):
+            return (1, 0)
+        if is_name(node, var_m2):
+            return (0, 1)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            sub = _term_coeff(node.operand)
+            return (-sub[0], -sub[1]) if sub else None
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+            for k_node, v_node in ((node.left, node.right), (node.right, node.left)):
+                k_val = None
+                if isinstance(k_node, ast.Constant) and type(k_node.value) is int:
+                    k_val = k_node.value
+                elif isinstance(k_node, ast.UnaryOp) and isinstance(k_node.op, ast.USub) and isinstance(k_node.operand, ast.Constant) and type(k_node.operand.value) is int:
+                    k_val = -k_node.operand.value
+                if k_val is not None:
+                    sub = _term_coeff(v_node)
+                    if sub:
+                        return (k_val * sub[0], k_val * sub[1])
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)):
+            L = _term_coeff(node.left)
+            R = _term_coeff(node.right)
+            if L and R:
+                return (L[0] + R[0], L[1] + R[1]) if isinstance(node.op, ast.Add) else (L[0] - R[0], L[1] - R[1])
+        return None
+
+    res = _term_coeff(rewritten_expr)
+    if res and (res[0] != 0 or res[1] != 0):
+        return res
+    return None
+
+
+def t_dp_rolling(tree):
+    """Optimize 2-state 1D dynamic programming list tabulations:
+      1) Constant-coefficient 2nd-order linear recurrences (`f[i-1] + f[i-2]`, `c1*f[i-1] + c2*f[i-2]`)
+         -> O(log n) fast doubling / binary matrix exponentiation in O(1) space.
+      2) General 2-state 1D DP (`f.append(F(f[i-1], f[i-2], i))`)
+         -> O(1)-space rolling scalar variables."""
+    changes = []
+    for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        for _, stmts in iter_stmt_lists(fn):
+            if stmts and _enclosing_function(stmts[0]) is not fn:
+                continue
+            for k in range(len(stmts) - 2):
+                s0, s1, s2 = stmts[k], stmts[k + 1], stmts[k + 2]
+                if in_generated_fallback(s0):
+                    continue
+                if not (isinstance(s0, ast.Assign) and len(s0.targets) == 1 and isinstance(s0.targets[0], ast.Name)
+                        and isinstance(s0.value, ast.List) and len(s0.value.elts) == 2
+                        and isinstance(s1, ast.For) and isinstance(s1.target, ast.Name) and not s1.orelse
+                        and isinstance(s1.iter, ast.Call) and is_name(s1.iter.func, "range") and len(s1.iter.args) == 2 and not s1.iter.keywords
+                        and len(s1.body) == 1 and isinstance(s1.body[0], ast.Expr) and isinstance(s1.body[0].value, ast.Call)
+                        and isinstance(s2, ast.Return) and isinstance(s2.value, ast.Subscript) and isinstance(s2.value.value, ast.Name)):
+                    continue
+                dp = s0.targets[0].id
+                e0, e1 = s0.value.elts
+                i_var = s1.target.id
+                lo_arg, hi_arg = s1.iter.args
+                ap_call = s1.body[0].value
+                if not (is_const_int(lo_arg) and lo_arg.value == 2
+                        and call_name(ap_call) == ".append" and is_name(ap_call.func.value, dp) and len(ap_call.args) == 1
+                        and s2.value.value.id == dp
+                        and _pure(e0) and _pure(e1) and dp not in node_names(e0) and dp not in node_names(e1) and dp not in node_names(hi_arg)):
+                    continue
+                # Ensure `dp` is never used outside `[s0, s1, s2]` inside `fn`
+                region_dp_refs = sum(1 for st in (s0, s1, s2) for x in ast.walk(st) if isinstance(x, ast.Name) and x.id == dp)
+                total_dp_refs = sum(1 for x in ast.walk(fn) if isinstance(x, ast.Name) and x.id == dp)
+                if total_dp_refs != region_dp_refs:
+                    continue
+
+                used = _all_names(tree)
+                v_m2, v_m1 = _fresh("_dp0", used), _fresh("_dp1", used)
+                step_ast, ok_step = _extract_dp_step(ap_call.args[0], dp, i_var, v_m1, v_m2)
+                if not ok_step or not _pure(step_ast):
+                    continue
+
+                ret_sl = s2.value.slice
+                ret_is_neg1 = (isinstance(ret_sl, ast.UnaryOp) and isinstance(ret_sl.op, ast.USub) and is_const_int(ret_sl.operand) and ret_sl.operand.value == 1) or (is_const_int(ret_sl) and ret_sl.value == -1)
+                n_name = None
+                if (isinstance(ret_sl, ast.Name) and isinstance(hi_arg, ast.BinOp) and isinstance(hi_arg.op, ast.Add)
+                        and is_name(hi_arg.left, ret_sl.id) and is_const_int(hi_arg.right) and hi_arg.right.value == 1):
+                    n_name = ret_sl.id
+
+                e0_src, e1_src = ast.unparse(e0), ast.unparse(e1)
+                step_src = ast.unparse(step_ast)
+
+                # Case 1: Constant-coefficient linear recurrence with `range(2, n + 1)` and `return dp[n]` -> O(log n)
+                coeffs = _linear_recurrence_2term(step_ast, v_m1, v_m2)
+                if (n_name is not None and coeffs is not None
+                        and isinstance(e0, ast.Constant) and type(e0.value) is int
+                        and isinstance(e1, ast.Constant) and type(e1.value) is int):
+                    v0_i, v1_i = e0.value, e1.value
+                    c1, c2 = coeffs
+                    if (c1, c2) == (1, 1):
+                        fa, fb, fc, fd, fbit = _fresh("_a", used), _fresh("_b", used), _fresh("_c", used), _fresh("_d", used), _fresh("_bit", used)
+                        tail_ret = f"return {fa}" if (v0_i == 0 and v1_i == 1) else f"return {v0_i} * ({fb} - {fa}) + {v1_i} * {fa}"
+                        fast_src = (
+                            f"if {n_name} < 2:\n"
+                            f"    return [{v0_i}, {v1_i}][{n_name}]\n"
+                            f"{fa}, {fb} = 0, 1\n"
+                            f"for {fbit} in range({n_name}.bit_length() - 1, -1, -1):\n"
+                            f"    {fc} = {fa} * (({fb} << 1) - {fa})\n"
+                            f"    {fd} = {fa} * {fa} + {fb} * {fb}\n"
+                            f"    if ({n_name} >> {fbit}) & 1:\n"
+                            f"        {fa}, {fb} = {fd}, {fc} + {fd}\n"
+                            f"    else:\n"
+                            f"        {fa}, {fb} = {fc}, {fd}\n"
+                            f"{tail_ret}"
+                        )
+                        title = "Iterative Fibonacci list tabulation → O(log n) fast doubling (O(1) space)"
+                        detail = f"Eliminates the O(n) `{dp}` list and reduces O(n) additions to O(log n) fast-doubling steps in O(1) space."
+                    else:
+                        m00, m01, m10, m11 = _fresh("_m00", used), _fresh("_m01", used), _fresh("_m10", used), _fresh("_m11", used)
+                        r00, r01, r10, r11 = _fresh("_r00", used), _fresh("_r01", used), _fresh("_r10", used), _fresh("_r11", used)
+                        ve = _fresh("_e", used)
+                        fast_src = (
+                            f"if {n_name} < 2:\n"
+                            f"    return [{v0_i}, {v1_i}][{n_name}]\n"
+                            f"{m00}, {m01}, {m10}, {m11} = {c1}, {c2}, 1, 0\n"
+                            f"{r00}, {r01}, {r10}, {r11} = 1, 0, 0, 1\n"
+                            f"{ve} = {n_name} - 1\n"
+                            f"while {ve} > 0:\n"
+                            f"    if {ve} & 1:\n"
+                            f"        {r00}, {r01}, {r10}, {r11} = {r00} * {m00} + {r01} * {m10}, {r00} * {m01} + {r01} * {m11}, {r10} * {m00} + {r11} * {m10}, {r10} * {m01} + {r11} * {m11}\n"
+                            f"    {m00}, {m01}, {m10}, {m11} = {m00} * {m00} + {m01} * {m10}, {m00} * {m01} + {m01} * {m11}, {m10} * {m00} + {m11} * {m10}, {m10} * {m01} + {m11} * {m11}\n"
+                            f"    {ve} >>= 1\n"
+                            f"return {r00} * {v1_i} + {r01} * {v0_i}"
+                        )
+                        title = "2nd-order linear recurrence list → O(log n) binary matrix exponentiation"
+                        detail = f"Replaces O(n) list tabulation `{dp}` with O(log n) 2×2 matrix exponentiation in O(1) space."
+                    guarded = ast.fix_missing_locations(ast.If(
+                        test=ast.parse(f"isinstance({n_name}, int)", mode="eval").body,
+                        body=ast.parse(fast_src).body,
+                        orelse=[copy.deepcopy(s0), copy.deepcopy(s1), copy.deepcopy(s2)],
+                    ))
+                    changes.append(("replace_region", fn.name, (stmts, k, 3, [guarded], []), Change(
+                        title, detail, fn.name, _stmts_src([s0, s1, s2]), ast.unparse(guarded))))
+                    break
+
+                # Case 2: General 2-state 1D DP rolling scalar variables -> O(1) space, zero list overhead
+                if n_name is not None:
+                    fast_src = (
+                        f"if {n_name} < 2:\n"
+                        f"    return [{e0_src}, {e1_src}][{n_name}]\n"
+                        f"{v_m2}, {v_m1} = {e0_src}, {e1_src}\n"
+                        f"for {i_var} in range(2, {n_name} + 1):\n"
+                        f"    {v_m2}, {v_m1} = {v_m1}, {step_src}\n"
+                        f"return {v_m1}"
+                    )
+                    guarded = ast.fix_missing_locations(ast.If(
+                        test=ast.parse(f"isinstance({n_name}, int)", mode="eval").body,
+                        body=ast.parse(fast_src).body,
+                        orelse=[copy.deepcopy(s0), copy.deepcopy(s1), copy.deepcopy(s2)],
+                    ))
+                    changes.append(("replace_region", fn.name, (stmts, k, 3, [guarded], []), Change(
+                        f"1D DP list `{dp}` → O(1)-space rolling scalar variables",
+                        f"`{dp}` only ever reads its last two entries (`{dp}[{i_var}-1]`, `{dp}[{i_var}-2]`); scalar tuple rolling eliminates O(n) list growth and subscripting.",
+                        fn.name, _stmts_src([s0, s1, s2]), ast.unparse(guarded))))
+                    break
+                elif ret_is_neg1:
+                    hi_src = ast.unparse(hi_arg)
+                    new_stmts = ast.parse(
+                        f"{v_m2}, {v_m1} = {e0_src}, {e1_src}\n"
+                        f"for {i_var} in range(2, {hi_src}):\n"
+                        f"    {v_m2}, {v_m1} = {v_m1}, {step_src}\n"
+                        f"return {v_m1}"
+                    ).body
+                    changes.append(("replace_region", fn.name, (stmts, k, 3, new_stmts, []), Change(
+                        f"1D DP list `{dp}` → O(1)-space rolling scalar variables",
+                        f"`{dp}` only ever reads its last two entries; scalar tuple rolling eliminates O(n) list allocation and `.append()` overhead.",
+                        fn.name, _stmts_src([s0, s1, s2]), _stmts_src(new_stmts))))
+                    break
     return changes
 
 
@@ -2814,6 +3468,10 @@ def apply_change(tree, kind, payload, analyzer):
     elif kind == "replace_pair":
         stmts, k, new = payload
         stmts[k:k + 2] = [new]
+    elif kind == "replace_pair_import":
+        stmts, k, new, imp = payload
+        stmts[k:k + 2] = [new]
+        _ensure_import(tree, *imp)
     elif kind == "replace_iter":
         lp, new_iter, imp = payload
         lp.iter = new_iter
@@ -2882,8 +3540,12 @@ _FINDERS = {
     "algo": lambda t, a: t_algo_templates(t),
     "pairs": lambda t, a: t_pair_patterns(t),
     "memo": lambda t, a: t_memoize(t, a),
+    "dp_rolling": lambda t, a: t_dp_rolling(t),
     "prime": lambda t, a: t_prime_sqrt(t),
+    "divisor": lambda t, a: t_divisor_sqrt(t),
+    "gcd": lambda t, a: t_gcd_reduction(t),
     "sort": lambda t, a: t_sort_detection(t),
+    "order_dedup": lambda t, a: t_order_dedup(t),
     "membership": lambda t, a: t_membership_set(t, a),
     "shadow_set": lambda t, a: t_shadow_set(t),
     "counter": lambda t, a: t_count_counter(t),
@@ -2922,6 +3584,7 @@ _CONSTANT_FACTOR_MULTI_PASS = {
     "canon_reverse", "canon_revrange", "canon_diagonal", "palindrome_general", "cleanup",
     "idioms", "linear_scan", "bracket_balance", "char_check",
     "dead_branch", "dead_code", "subarray_sum_k", "sliding_window", "strjoin", "pairs", "membership",
+    "sort", "closed_form", "counter", "shadow_set", "gcd", "divisor", "order_dedup", "dp_rolling",
 }
 
 # Phased pipeline (do NOT interleave; complete one phase before the next):
@@ -2938,7 +3601,8 @@ PHASES = [
     "cleanup",
 ]
 PHASE_ORDER = {
-    "algorithmic": ["inline_helper", "algo", "count_diff", "reverse_build", "pairs", "memo", "prime", "sort", "membership",
+    "algorithmic": ["inline_helper", "algo", "count_diff", "reverse_build", "pairs", "memo", "dp_rolling",
+                    "prime", "divisor", "gcd", "sort", "order_dedup", "membership",
                     "shadow_set", "counter", "nested_eq", "deque", "closed_form", "direct_join", "strjoin",
                     "sliding_window_loop", "sliding_window", "sliding_extrema", "prefix_sum", "hoist", "linear_scan", "idioms"],
     "canonicalization": ["canon_reverse", "canon_revrange", "canon_diagonal"],
