@@ -1,0 +1,260 @@
+<mxfile host="app.diagrams.net" modified="2026-11-28T21:15:00.000Z" agent="VeriFlow" version="24.7.17" type="device">
+  <diagram id="veriflow-working-flow" name="Working Flow Diagram">
+    <mxGraphModel dx="1420" dy="1080" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1280" pageHeight="1040" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+
+        <!-- ==================== COLUMN HEADERS ==================== -->
+        <mxCell id="wf_h1" value="Online Code Optimization Flow (run_pipeline)" style="text;html=1;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontStyle=1;fontSize=13;fontColor=#000000;" vertex="1" parent="1">
+          <mxGeometry x="120" y="25" width="380" height="28" as="geometry" />
+        </mxCell>
+        <mxCell id="wf_h2" value="Offline Neural Cost Model Training Flow (ml/)" style="text;html=1;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontStyle=1;fontSize=13;fontColor=#000000;" vertex="1" parent="1">
+          <mxGeometry x="760" y="25" width="380" height="28" as="geometry" />
+        </mxCell>
+
+        <!-- ==================== LEFT FLOW: ONLINE OPTIMIZER ==================== -->
+        <!-- Start Node -->
+        <mxCell id="L_start" value="" style="ellipse;html=1;shape=startState;fillColor=#000000;strokeColor=#000000;" vertex="1" parent="1">
+          <mxGeometry x="295" y="65" width="30" height="30" as="geometry" />
+        </mxCell>
+
+        <!-- Step 1 -->
+        <mxCell id="L_s1" value="Developer Enters Python Code &amp; Clicks Optimize" style="rounded=1;whiteSpace=wrap;html=1;arcSize=35;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+          <mxGeometry x="170" y="125" width="280" height="44" as="geometry" />
+        </mxCell>
+
+        <!-- Decision 1: Parse AST -->
+        <mxCell id="L_d1" value="Valid Python&#xa;Syntax?" style="rhombus;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="245" y="198" width="130" height="74" as="geometry" />
+        </mxCell>
+
+        <!-- Error Branch -->
+        <mxCell id="L_err" value="Return SyntaxError&#xa;Diagnostic Banner" style="rounded=1;whiteSpace=wrap;html=1;arcSize=35;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="40" y="213" width="155" height="44" as="geometry" />
+        </mxCell>
+        <mxCell id="L_end_err" value="" style="ellipse;html=1;shape=endState;fillColor=#000000;strokeColor=#000000;" vertex="1" parent="1">
+          <mxGeometry x="102" y="290" width="30" height="30" as="geometry" />
+        </mxCell>
+
+        <!-- Step 2: Static Analyzer & Type Inference -->
+        <mxCell id="L_s2" value="StaticAnalyzer.analyze() + infer_types()&#xa;(Symbolic Big-O &amp; Parameter Shapes)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+          <mxGeometry x="170" y="305" width="280" height="48" as="geometry" />
+        </mxCell>
+
+        <!-- Step 3: Rule Discovery & Neural Scoring -->
+        <mxCell id="L_s3" value="Run 36 AST Finders (_FINDERS) &amp; Rank via&#xa;COST_MODEL.score_trees() (Beam Width K = 2)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+          <mxGeometry x="170" y="383" width="280" height="48" as="geometry" />
+        </mxCell>
+
+        <!-- Step 4: Differential Verification -->
+        <mxCell id="L_s4" value="Differential Test on 300+ Inputs&#xa;(strict_equal + Exception Parity)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+          <mxGeometry x="170" y="461" width="280" height="48" as="geometry" />
+        </mxCell>
+
+        <!-- Decision 2: Equivalent? -->
+        <mxCell id="L_d2" value="Semantically&#xa;Equivalent?" style="rhombus;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="245" y="538" width="130" height="74" as="geometry" />
+        </mxCell>
+
+        <!-- Reject Candidate Box -->
+        <mxCell id="L_rej" value="Discard Candidate&#xa;(status = &quot;rejected&quot;)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=35;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="495" y="553" width="155" height="44" as="geometry" />
+        </mxCell>
+
+        <!-- Step 5: Paired A/B Guard -->
+        <mxCell id="L_s5" value="Paired Interleaved A/B Guard (ab_guard)&#xa;&amp; Per-Function Adversarial Benchmark" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+          <mxGeometry x="170" y="645" width="280" height="48" as="geometry" />
+        </mxCell>
+
+        <!-- Decision 3: Faster than Original? -->
+        <mxCell id="L_d3" value="Faster than&#xa;Baseline?" style="rhombus;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="245" y="722" width="130" height="74" as="geometry" />
+        </mxCell>
+
+        <!-- Revert Baseline Box -->
+        <mxCell id="L_rev" value="Final Gate Reverts to&#xa;Unchanged Source" style="rounded=1;whiteSpace=wrap;html=1;arcSize=35;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="495" y="737" width="155" height="44" as="geometry" />
+        </mxCell>
+
+        <!-- Step 6: Render Results & Transformation Graph -->
+        <mxCell id="L_s6" value="Emit Verified Optimized Code + Render&#xa;TransformationGraph &amp; Speedup Bars" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+          <mxGeometry x="170" y="830" width="280" height="48" as="geometry" />
+        </mxCell>
+
+        <!-- Final Node Left -->
+        <mxCell id="L_end" value="" style="ellipse;html=1;shape=endState;fillColor=#000000;strokeColor=#000000;" vertex="1" parent="1">
+          <mxGeometry x="295" y="910" width="30" height="30" as="geometry" />
+        </mxCell>
+
+        <!-- Left Edges -->
+        <mxCell id="Le1" value="" style="endArrow=block;endFill=1;strokeColor=#000000;" edge="1" parent="1" source="L_start" target="L_s1">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="Le2" value="" style="endArrow=block;endFill=1;strokeColor=#000000;" edge="1" parent="1" source="L_s1" target="L_d1">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="Le3" value="No" style="endArrow=block;endFill=1;strokeColor=#000000;fontSize=10.5;" edge="1" parent="1" source="L_d1" target="L_err">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="Le3b" value="" style="endArrow=block;endFill=1;strokeColor=#000000;" edge="1" parent="1" source="L_err" target="L_end_err">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="Le4" value="Yes" style="endArrow=block;endFill=1;strokeColor=#000000;fontSize=10.5;" edge="1" parent="1" source="L_d1" target="L_s2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="Le5" value="" style="endArrow=block;endFill=1;strokeColor=#000000;" edge="1" parent="1" source="L_s2" target="L_s3">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="Le6" value="" style="endArrow=block;endFill=1;strokeColor=#000000;" edge="1" parent="1" source="L_s3" target="L_s4">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="Le7" value="" style="endArrow=block;endFill=1;strokeColor=#000000;" edge="1" parent="1" source="L_s4" target="L_d2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="Le8" value="No" style="endArrow=block;endFill=1;strokeColor=#000000;fontSize=10.5;" edge="1" parent="1" source="L_d2" target="L_rej">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="Le8b" value="Next Beam Candidate" style="edgeStyle=orthogonalEdgeStyle;rounded=0;endArrow=block;endFill=1;strokeColor=#000000;fontSize=10;" edge="1" parent="1" source="L_rej" target="L_s3">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="572" y="407" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="Le9" value="Yes" style="endArrow=block;endFill=1;strokeColor=#000000;fontSize=10.5;" edge="1" parent="1" source="L_d2" target="L_s5">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="Le10" value="" style="endArrow=block;endFill=1;strokeColor=#000000;" edge="1" parent="1" source="L_s5" target="L_d3">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="Le11" value="No" style="endArrow=block;endFill=1;strokeColor=#000000;fontSize=10.5;" edge="1" parent="1" source="L_d3" target="L_rev">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="Le11b" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;endArrow=block;endFill=1;strokeColor=#000000;" edge="1" parent="1" source="L_rev" target="L_s6">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="572" y="854" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="Le12" value="Yes" style="endArrow=block;endFill=1;strokeColor=#000000;fontSize=10.5;" edge="1" parent="1" source="L_d3" target="L_s6">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="Le13" value="" style="endArrow=block;endFill=1;strokeColor=#000000;" edge="1" parent="1" source="L_s6" target="L_end">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <!-- ==================== RIGHT FLOW: OFFLINE NEURAL TRAINER ==================== -->
+        <!-- Start Node -->
+        <mxCell id="R_start" value="" style="ellipse;html=1;shape=startState;fillColor=#000000;strokeColor=#000000;" vertex="1" parent="1">
+          <mxGeometry x="935" y="65" width="30" height="30" as="geometry" />
+        </mxCell>
+
+        <!-- Step 1 -->
+        <mxCell id="R_s1" value="Synthesize Algorithmic Corpus Templates&#xa;(ml/generate_dataset.py)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+          <mxGeometry x="810" y="125" width="280" height="48" as="geometry" />
+        </mxCell>
+
+        <!-- Step 2 -->
+        <mxCell id="R_s2" value="Apply Real Engine Finders &amp; Benchmark&#xa;(before, after) Pairs on Adversarial Inputs" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+          <mxGeometry x="810" y="208" width="280" height="48" as="geometry" />
+        </mxCell>
+
+        <!-- Step 3 -->
+        <mxCell id="R_s3" value="Extract 44-Dim AST &amp; Symbolic Feature Vectors&#xa;(extract_rewrite_features -&gt; 2,528 Samples)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+          <mxGeometry x="810" y="291" width="280" height="48" as="geometry" />
+        </mxCell>
+
+        <!-- Step 4 -->
+        <mxCell id="R_s4" value="Group-Stratified 85% / 15% Split by&#xa;Template Family (Zero Data Leakage)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+          <mxGeometry x="810" y="374" width="280" height="48" as="geometry" />
+        </mxCell>
+
+        <!-- Step 5 -->
+        <mxCell id="R_s5" value="Train NeuralCostMLP (44-&gt;64-&gt;32-&gt;2)&#xa;with AdamW + Cosine LR + Huber + BCE Loss" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+          <mxGeometry x="810" y="457" width="280" height="48" as="geometry" />
+        </mxCell>
+
+        <!-- Decision R1: Validation Threshold -->
+        <mxCell id="R_d1" value="Held-out R² &gt;= 0.85&#xa;&amp; Acc &gt;= 90%?" style="rhombus;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontSize=10.5;" vertex="1" parent="1">
+          <mxGeometry x="875" y="538" width="150" height="78" as="geometry" />
+        </mxCell>
+
+        <!-- Retrain Box -->
+        <mxCell id="R_tune" value="Continue Epoch /&#xa;Adjust Hyperparams" style="rounded=1;whiteSpace=wrap;html=1;arcSize=35;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="1085" y="555" width="155" height="44" as="geometry" />
+        </mxCell>
+
+        <!-- Step 6 -->
+        <mxCell id="R_s6" value="Pack Float32 Weights to Base64 Blob&#xa;(ml/export_to_engine.py)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+          <mxGeometry x="810" y="650" width="280" height="48" as="geometry" />
+        </mxCell>
+
+        <!-- Step 7 -->
+        <mxCell id="R_s7" value="Embed _NEURAL_WEIGHTS_B64 inside&#xa;src/engine/engine_04_optimize.py" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+          <mxGeometry x="810" y="735" width="280" height="48" as="geometry" />
+        </mxCell>
+
+        <!-- End Node Right -->
+        <mxCell id="R_end" value="" style="ellipse;html=1;shape=endState;fillColor=#000000;strokeColor=#000000;" vertex="1" parent="1">
+          <mxGeometry x="935" y="820" width="30" height="30" as="geometry" />
+        </mxCell>
+
+        <!-- Right Edges -->
+        <mxCell id="Re1" value="" style="endArrow=block;endFill=1;strokeColor=#000000;" edge="1" parent="1" source="R_start" target="R_s1">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="Re2" value="" style="endArrow=block;endFill=1;strokeColor=#000000;" edge="1" parent="1" source="R_s1" target="R_s2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="Re3" value="" style="endArrow=block;endFill=1;strokeColor=#000000;" edge="1" parent="1" source="R_s2" target="R_s3">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="Re4" value="" style="endArrow=block;endFill=1;strokeColor=#000000;" edge="1" parent="1" source="R_s3" target="R_s4">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="Re5" value="" style="endArrow=block;endFill=1;strokeColor=#000000;" edge="1" parent="1" source="R_s4" target="R_s5">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="Re6" value="" style="endArrow=block;endFill=1;strokeColor=#000000;" edge="1" parent="1" source="R_s5" target="R_d1">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="Re7" value="No" style="endArrow=block;endFill=1;strokeColor=#000000;fontSize=10.5;" edge="1" parent="1" source="R_d1" target="R_tune">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="Re7b" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;endArrow=block;endFill=1;strokeColor=#000000;" edge="1" parent="1" source="R_tune" target="R_s5">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1162" y="481" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="Re8" value="Yes" style="endArrow=block;endFill=1;strokeColor=#000000;fontSize=10.5;" edge="1" parent="1" source="R_d1" target="R_s6">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="Re9" value="" style="endArrow=block;endFill=1;strokeColor=#000000;" edge="1" parent="1" source="R_s6" target="R_s7">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="Re10" value="" style="endArrow=block;endFill=1;strokeColor=#000000;" edge="1" parent="1" source="R_s7" target="R_end">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <!-- Cross-Flow Dashed Link: Embedded Weights feed Online COST_MODEL -->
+        <mxCell id="X_weights" value="«feeds embedded weights»" style="edgeStyle=orthogonalEdgeStyle;rounded=0;dashed=1;endArrow=open;endFill=0;strokeColor=#000000;fontSize=10.5;" edge="1" parent="1" source="R_s7" target="L_s3">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="720" y="759" />
+              <mxPoint x="720" y="395" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <!-- Caption -->
+        <mxCell id="wf_cap" value="Figure 3.3: VeriFlow Optimizer: Working Flow Activity Diagram" style="text;html=1;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontSize=14;fontColor=#000000;" vertex="1" parent="1">
+          <mxGeometry x="410" y="970" width="460" height="30" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
