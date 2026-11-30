@@ -129,7 +129,7 @@ CN2 = Cx(2)
 # AST helpers
 # --------------------------------------------------------------------------
 LIST_NAMES = {"arr", "array", "nums", "numbers", "lst", "list", "items", "values", "data",
-              "elements", "a", "b", "seq", "sequence", "l", "xs", "ys", "vals", "vector",
+              "elements", "seq", "sequence", "l", "xs", "ys", "vals", "vector",
               "numbers_list", "input_list", "words", "lists", "collection", "prices", "heights",
               "weights", "scores", "points", "intervals", "digits"}
 INT_NAMES = {"n", "num", "number", "k", "x", "y", "m", "target", "limit", "size", "count",
@@ -251,16 +251,33 @@ def contains_node_type(node, types):
 # --------------------------------------------------------------------------
 # Type inference for parameters (used for benchmarks & differential testing)
 # --------------------------------------------------------------------------
+def _effective_fn_args(fn):
+    """Parameters excluding receiver `self`/`cls` on non-static class methods."""
+    args = list(fn.args.args)
+    if args and args[0].arg in ("self", "cls") and isinstance(getattr(fn, "_parent", None), ast.ClassDef):
+        if not any(isinstance(d, ast.Name) and d.id == "staticmethod" for d in fn.decorator_list):
+            return args[1:]
+    return args
+
+
 def infer_param_types(fn, tree, source_calls):
-    """Return list of type tags for params: int | list | str | matrix | dict | float | any"""
-    params = [a.arg for a in fn.args.args]
+    """Return list of type tags for params: int | list | str | strlist | floatlist | matrix | dict | float | set | any"""
+    eff_args = _effective_fn_args(fn)
+    params = [a.arg for a in eff_args]
     tags = {}
     # 1) annotations
-    for a in fn.args.args:
+    for a in eff_args:
         if a.annotation is not None:
             ann = ast.unparse(a.annotation).lower()
-            if "list" in ann or "sequence" in ann or "iterable" in ann:
-                tags[a.arg] = "matrix" if ann.count("list") >= 2 else "list"
+            if "list" in ann or "sequence" in ann or "iterable" in ann or "tuple" in ann:
+                if ann.count("list") + ann.count("tuple") >= 2:
+                    tags[a.arg] = "matrix"
+                elif "str" in ann:
+                    tags[a.arg] = "strlist"
+                elif "float" in ann:
+                    tags[a.arg] = "floatlist"
+                else:
+                    tags[a.arg] = "list"
             elif "int" in ann:
                 tags[a.arg] = "int"
             elif "str" in ann:
@@ -271,7 +288,7 @@ def infer_param_types(fn, tree, source_calls):
                 tags[a.arg] = "float"
             elif "set" in ann:
                 tags[a.arg] = "set"
-    # 2) literal arguments at call sites (including simple `[c] * k` constant repeats)
+    # 2) literal arguments at call sites (including simple `[c] * k` constant repeats) + doctest `>>> fn(...)`
     for call in source_calls.get(fn.name, []):
         for i, arg in enumerate(call.args):
             if i >= len(params) or params[i] in tags:
@@ -280,6 +297,13 @@ def infer_param_types(fn, tree, source_calls):
             if not ok_val:
                 continue
             tags[params[i]] = _tag_of_value(val)
+    try:
+        for doc_args in extract_docstring_calls(fn):
+            for i, val in enumerate(doc_args):
+                if i < len(params) and params[i] not in tags:
+                    tags[params[i]] = _tag_of_value(val)
+    except Exception:
+        pass
     # 3) usage inside function body
     for p in params:
         if p in tags:
@@ -294,7 +318,9 @@ def infer_param_types(fn, tree, source_calls):
         lp = p.lower()
         if lp in MATRIX_NAMES:
             tags[p] = "matrix"
-        elif lp in LIST_NAMES or lp.endswith("list") or lp.endswith("arr") or lp.endswith("s") and lp not in STR_NAMES and lp not in INT_NAMES:
+        elif lp in ("words", "strs", "strings", "lines", "tokens", "names", "sentences"):
+            tags[p] = "strlist"
+        elif lp in LIST_NAMES or lp.endswith("list") or lp.endswith("arr") or lp.endswith("tup") or (lp.endswith("s") and len(lp) > 2 and lp not in STR_NAMES and lp not in INT_NAMES):
             tags[p] = "list"
         elif lp in STR_NAMES or "str" in lp or "text" in lp or "word" in lp:
             tags[p] = "str"
@@ -340,6 +366,8 @@ def _tag_of_value(val):
             return "matrix"
         if val and isinstance(val[0], str):
             return "strlist"
+        if val and isinstance(val[0], float):
+            return "floatlist"
         return "list"
     if isinstance(val, dict):
         return "dict"
@@ -467,9 +495,13 @@ def make_value(tag, n, rng, secondary=False, alpha=None):
             return SECONDARY_STRATEGIES[STRATEGY["secondary"]](n)
         return PRIMARY_INT_STRATEGIES[STRATEGY["primary"]](n)
     if tag == "float":
+        if secondary:
+            return 1e-9 if STRATEGY.get("secondary") == "big" else 0.5
         return float(n)
     if tag == "list":
         return LIST_STRATEGIES[STRATEGY["list"]](n, rng)
+    if tag == "floatlist":
+        return [float(v) + 0.375 for v in LIST_STRATEGIES[STRATEGY["list"]](n, rng)]
     if tag == "strlist":
         return ["".join(rng.choice("abcdefgh") for _ in range(rng.randint(1, 6))) for _ in range(n)]
     if tag == "str":
@@ -493,6 +525,7 @@ def make_value(tag, n, rng, secondary=False, alpha=None):
 PROBE_CANDIDATES = {
     "str": "racecar",
     "list": [1, 2, 3, 2, 1],
+    "floatlist": [1.0, 2.5, 4.0],
     "strlist": ["hello", "world"],
     "int": 5,
     "matrix": [[1, 2], [3, 4]],
@@ -511,25 +544,29 @@ def probe_signature_prioritized(fn, initial_tags):
     # 1. Try initial_tags first
     try:
         args = [copy.deepcopy(PROBE_CANDIDATES.get(t, 5)) for t in initial_tags]
-        fn(*args)
+        with_deadline(fn, 0.04)(*args)
         return list(initial_tags)
     except (TypeError, ValueError, AttributeError):
         pass
-    except Exception:
+    except (Exception, _Deadline):
         return list(initial_tags)
 
-    # 2. Try alternatives: prioritize str, list, int, strlist, matrix
+    # 2. Try alternatives: prioritize str, list, int, strlist, matrix (bounded so high-arity functions never stall)
     import itertools
     types = ["str", "list", "int", "strlist", "matrix", "dict"]
-    for combo in itertools.product(types, repeat=len(initial_tags)):
+    for probes, combo in enumerate(itertools.product(types, repeat=len(initial_tags))):
+        if probes >= 48:
+            break
         if list(combo) == list(initial_tags):
             continue
         try:
             args = [copy.deepcopy(PROBE_CANDIDATES[t]) for t in combo]
-            fn(*args)
+            with_deadline(fn, 0.03)(*args)
             return list(combo)
         except (TypeError, ValueError, AttributeError, IndexError):
             continue
+        except _Deadline:
+            return list(initial_tags)
         except Exception:
             return list(combo)
     return list(initial_tags)
@@ -541,7 +578,7 @@ def make_args(tags, n, seed, shapes=None):
     rng = random.Random(seed)
     args = []
     primary_done = False
-    has_collection = any(t in ("list", "str", "matrix", "dict", "set", "strlist") for t in tags)
+    has_collection = any(t in ("list", "floatlist", "str", "matrix", "dict", "set", "strlist") for t in tags)
     graph = None
     span = n
     # build graphs first: node parameters are drawn from their keys
@@ -559,10 +596,11 @@ def make_args(tags, n, seed, shapes=None):
             if graph is not None and t == "int":
                 args.append(list(graph)[n % len(graph)])
                 continue
+            eff_n = min(max(1, n), 5) if shape == "exp_int" else n
             if has_collection:
-                args.append(make_value(t, n, rng, secondary=True))
+                args.append(min(5, make_value(t, eff_n, rng, secondary=True)) if shape == "exp_int" else make_value(t, eff_n, rng, secondary=True))
             else:
-                args.append(make_value(t, n, rng, secondary=primary_done))
+                args.append(make_value(t, eff_n, rng, secondary=primary_done))
                 primary_done = True
         elif shape == "pairs" and t in ("list", "matrix"):
             # shape wins over the tag: the probe often (mis)tags a list-of-pairs as "matrix" because a
@@ -658,6 +696,13 @@ class StaticAnalyzer:
             args = iter_node.args
             if all(is_const_int(a) for a in args):
                 return C1
+            for a in args:
+                for sub in ast.walk(a):
+                    if isinstance(sub, ast.BinOp) and isinstance(sub.op, (ast.Pow, ast.LShift)) and not isinstance(sub.right, ast.Constant):
+                        return Cx(e=2)
+                    if isinstance(sub, ast.Call) and call_name(sub) in ("pow", ".factorial", "factorial") and sub.args:
+                        if not isinstance(sub.args[-1], ast.Constant):
+                            return Cx(e=2)
             src = ast.unparse(iter_node)
             if "** 0.5" in src or "sqrt(" in src or "isqrt(" in src:
                 return CSQRT
@@ -894,6 +939,12 @@ class StaticAnalyzer:
             return CLOG
         if base_cn in ("permutations",):
             return Cx(fact=True)
+        if base_cn in ("combinations", "combinations_with_replacement"):
+            if len(node.args) >= 2 and is_const_int(node.args[1]) and node.args[1].value >= 0:
+                return Cx(p=max(1, min(4, node.args[1].value)))
+            return Cx(e=2)
+        if base_cn == "product" and any(kw.arg == "repeat" and not is_const_int(kw.value) for kw in node.keywords):
+            return Cx(e=2)
         if cn == "range":
             return C1
         if cn in self.functions and isinstance(node.func, ast.Name):
@@ -1180,8 +1231,12 @@ def run_program(code, repeats=5, budget=1.0, stdin=""):
         sys.stdin = io.StringIO(stdin)
         t0 = time.perf_counter()
         try:
-            exec(compiled, ns)
+            with_deadline(exec, max(0.25, float(budget)))(compiled, ns)
             dt = time.perf_counter() - t0
+        except _Deadline:
+            dt = time.perf_counter() - t0
+            res.ok = False
+            res.error = f"TimeoutError: program execution exceeded {max(0.25, float(budget)):.2f}s"
         except RecursionError:
             dt = time.perf_counter() - t0
             res.ok = False
@@ -1377,8 +1432,36 @@ class _Deadline(BaseException):
 
 
 def with_deadline(fn, seconds):
-    """Wrap fn so a single call is aborted after `seconds` (works for pure-Python loops; used only for probing)."""
+    """Wrap fn so a single call is aborted after `seconds` (zero-overhead ITIMER_REAL on CPython main thread, sys.settrace fallback in Pyodide/nested calls)."""
+    import signal as _sig
+    import threading as _thr
+
     def wrapper(*a, **k):
+        use_itimer = (
+            hasattr(_sig, "setitimer")
+            and hasattr(_sig, "ITIMER_REAL")
+            and _thr.current_thread() is _thr.main_thread()
+            and sys.gettrace() is None
+        )
+        if use_itimer:
+            try:
+                cur_rem, _ = _sig.getitimer(_sig.ITIMER_REAL)
+                if cur_rem > 0:
+                    use_itimer = False
+            except Exception:
+                use_itimer = False
+        if use_itimer:
+            def _alarm_handler(signum, frame):
+                raise _Deadline()
+            old_h = _sig.getsignal(_sig.SIGALRM)
+            try:
+                _sig.signal(_sig.SIGALRM, _alarm_handler)
+                _sig.setitimer(_sig.ITIMER_REAL, max(0.001, float(seconds)), 0.01)
+                return fn(*a, **k)
+            finally:
+                _sig.setitimer(_sig.ITIMER_REAL, 0.0)
+                _sig.signal(_sig.SIGALRM, old_h)
+
         end = time.perf_counter() + seconds
         cnt = [0]
 
@@ -1401,9 +1484,9 @@ def choose_adversarial_strategy(fn, tags, exp_like=False, shapes=None):
     """Adversarial input search: try several input shapes at a calibration size and
     keep the combination that makes the function work hardest (≈ worst case).
     The chosen strategy is reused for the optimized code so both see identical inputs."""
-    has_collection = any(t in ("list", "str", "matrix", "dict", "set", "strlist") for t in tags)
+    has_collection = any(t in ("list", "floatlist", "str", "matrix", "dict", "set", "strlist") for t in tags)
     has_int = any(t in ("int", "float") for t in tags)
-    has_list = "list" in tags
+    has_list = any(t in ("list", "floatlist") for t in tags)
     has_str = "str" in tags
     has_alpha = bool(shapes and any((shapes.get("_alpha%d" % i)) for i, t in enumerate(tags) if t == "str"))
     list_opts = list(LIST_STRATEGIES) if has_list else ["unique"]
@@ -1461,7 +1544,7 @@ def choose_adversarial_strategy(fn, tags, exp_like=False, shapes=None):
 
 def growth_benchmark(ns, fn_name, tags, static_cx, budget=1.2, sizes=None, label="original", start_points=None, shapes=None):
     """Benchmark function at increasing sizes; returns list of {n, t_ms}."""
-    fn = ns.get(fn_name)
+    fn = _resolve_fn_callable(ns, fn_name)
     if not callable(fn):
         return [], "function not found in namespace"
     tags = probe_signature_prioritized(fn, tags)
@@ -1469,7 +1552,7 @@ def growth_benchmark(ns, fn_name, tags, static_cx, budget=1.2, sizes=None, label
     err = None
     start = time.perf_counter()
     exp_like = static_cx is not None and (static_cx.e or static_cx.fact)
-    has_collection = any(t in ("list", "str", "matrix", "dict", "set", "strlist") for t in tags)
+    has_collection = any(t in ("list", "floatlist", "str", "matrix", "dict", "set", "strlist") for t in tags)
     max_n = 60_000 if has_collection else 5_000_000
     if sizes is None:
         n = 4 if exp_like else 32
@@ -1648,6 +1731,46 @@ def _list_for(tag, shape, k, test_idx, rng, cap=None):
     """ordered pool of adversarial list contents"""
     k = min(k, cap) if cap else k
     mode = test_idx % 15
+    if tag == "strlist":
+        if mode == 0:
+            items = []
+        elif mode == 1:
+            items = [""]
+        elif mode == 2:
+            items = ["a"] * k
+        elif mode == 3:
+            items = ["ab", "ba", "ab", "a", "b"][:max(1, k)]
+        elif mode == 4:
+            items = [f"w{i}" for i in range(k, 0, -1)]
+        elif mode == 5:
+            items = [f"w{i}" for i in range(k)]
+        elif mode == 6:
+            items = ["hello", "world", "apple", "banana", "pear"][:max(1, k)]
+        elif mode == 12:
+            items = ["a", 1, None][:max(0, k)]
+        else:
+            items = ["".join(rng.choice("abcdef ") for _ in range(rng.randint(0, 5))).strip() for _ in range(k)]
+        return items
+    if tag == "floatlist":
+        if mode == 0:
+            items = []
+        elif mode == 1:
+            items = [0.0]
+        elif mode == 2:
+            items = [0.5] * k
+        elif mode == 3:
+            items = [-0.0, 0.0, 1.5, -1.5][:max(1, k)]
+        elif mode == 4:
+            items = [float(i) + 0.25 for i in range(k, 0, -1)]
+        elif mode == 5:
+            items = [float(i) * 0.5 for i in range(k)]
+        elif mode == 8:
+            items = [0.1, -0.0, float("inf"), float("nan"), 1e12][:max(1, k)]
+        elif mode == 13:
+            items = [0.1] * max(10, k)
+        else:
+            items = [round(rng.uniform(-5.0, 8.0), 3) for _ in range(k)]
+        return items
     if mode == 0:
         items = []
     elif mode == 1:
@@ -1679,8 +1802,11 @@ def _list_for(tag, shape, k, test_idx, rng, cap=None):
     else:
         items = [rng.randint(-3, 6) for _ in range(k)]
     items = items[:k] if (k and mode != 13) else (items if mode in (0, 13) else [])
-    if shape == "matrix":
-        return [[x] for x in items]
+    if shape == "matrix" or tag == "matrix":
+        if not items:
+            return []
+        m = max(1, min(4, len(items)))
+        return [[items[(r + c) % len(items)] for c in range(m)] for r in range(m)]
     if shape == "pairs":
         return [[items[i], items[(i + 1) % len(items)]] for i in range(len(items))] if items else []
     return items
@@ -1815,6 +1941,13 @@ def make_small_args(tags, seed, test_idx=0, int_cap=None, hints=None, shapes=Non
             # is a KeyError (a "both raised" run, which does not count as a normal run).
             if graph is not None and test_idx % 5 != 4:
                 out.append(list(graph)[test_idx % len(graph)])
+                continue
+            if shape == "exp_int":
+                exp_vals = [0, 1, 2, 3, 4, 5, -1, 1.1]
+                out.append(exp_vals[(test_idx + i) % len(exp_vals)])
+                continue
+            if (int_cap is None or int_cap > 10) and test_idx in (37 + i * 3, 73 + i * 3):
+                out.append(1.1)
                 continue
             if int_cap is not None and int_cap <= 10:
                 vals = list(range(1, int_cap + 1)) + [0, -1, -2]
@@ -1951,11 +2084,34 @@ def _usage_tag(fn, p):
 
 
 def shape_hints(fn):
-    """Per-argument shape refinements used by the generator: matrix / pairs / dictlists / pairsdict."""
-    params = [a.arg for a in fn.args.args]
+    """Per-argument shape refinements used by the generator: matrix / pairs / dictlists / pairsdict / exp_int."""
+    params = [a.arg for a in _effective_fn_args(fn)]
     shapes = {p: None for p in params}
     plural_str_names = {"words", "strs", "strings", "lines", "tokens", "names", "sentences"}
     for n in ast.walk(fn):
+        if isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Pow, ast.LShift)):
+            for rnm in node_names(n.right):
+                if rnm in shapes and shapes[rnm] is None:
+                    shapes[rnm] = "exp_int"
+        if isinstance(n, ast.Call) and call_name(n) in (
+            "pow", "factorial", ".factorial", "comb", ".comb", "perm", ".perm",
+            "combinations", ".combinations", "combinations_with_replacement", ".combinations_with_replacement",
+            "permutations", ".permutations", "product", ".product",
+        ):
+            cn_s = call_name(n).lstrip(".")
+            exp_nodes = []
+            if cn_s in ("pow", "combinations", "combinations_with_replacement") and len(n.args) >= 2:
+                exp_nodes.append(n.args[1])
+            elif cn_s == "permutations":
+                exp_nodes.extend(n.args)
+            elif cn_s == "product":
+                exp_nodes.extend(kw.value for kw in n.keywords if kw.arg == "repeat")
+            elif n.args:
+                exp_nodes.append(n.args[0])
+            for exp_arg in exp_nodes:
+                for rnm in node_names(exp_arg):
+                    if rnm in shapes and shapes[rnm] is None:
+                        shapes[rnm] = "exp_int"
         if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Subscript) and is_name(n.value.value) and n.value.value.id in shapes:
             shapes[n.value.value.id] = "matrix"
         if isinstance(n, ast.For) and isinstance(n.iter, ast.Name) and n.iter.id in shapes and n.iter.id.lower() not in plural_str_names:
@@ -1989,7 +2145,7 @@ def shape_map(fn, tags=None, source_tree=None):
       * `adj[s]` / element flow -> node (a scalar that must be one of the graph's keys)
     Names are never consulted for shapes."""
     hints = shape_hints(fn)
-    params = list(fn.args.args)
+    params = _effective_fn_args(fn)
     out = {SHAPE_KEY % i: hints.get(a.arg) for i, a in enumerate(params)}
     # a dict-typed parameter indexed by a parameter (or with in-range neighbour lists) is a graph
     for i, a in enumerate(params):
@@ -2073,7 +2229,7 @@ def _collect_str_consts(node, acc):
 
 def extract_param_alphabets(fn):
     """Extract per-parameter character alphabets from AST comparisons, memberships, dict tables, and str methods."""
-    params = [a.arg for a in fn.args.args]
+    params = [a.arg for a in _effective_fn_args(fn)]
     if not params:
         return {}
     # Map local aliases `s = param` and element variables `for ch in param:` / `ch = param[i]`
@@ -2146,7 +2302,7 @@ def extract_docstring_calls(fn):
     doc = ast.get_docstring(fn)
     if not doc:
         return []
-    arity = len(fn.args.args)
+    arity = len(_effective_fn_args(fn))
     snippets = []
     cur = []
     for line in doc.splitlines():
@@ -2308,12 +2464,13 @@ def purity_problem(fn, memo=False, tags=None):
     if memo:
         # unhashable evidence (structural or inferred-type), never parameter NAME guessing:
         # an int named `a` must memoize; a list named `x` must not.
+        eff_args = _effective_fn_args(fn)
         tagmap = {}
         if tags:
-            for a, t in zip(fn.args.args, tags):
+            for a, t in zip(eff_args, tags):
                 tagmap[a.arg] = t
-        for a in fn.args.args:
-            if tagmap.get(a.arg) in ("list", "matrix", "dict", "set", "strlist", "dictlists", "pairsdict"):
+        for a in eff_args:
+            if tagmap.get(a.arg) in ("list", "floatlist", "matrix", "dict", "set", "strlist", "dictlists", "pairsdict"):
                 return f"unhashable arg {a.arg}"
             if any(isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == a.arg for n in ast.walk(fn)):
                 return f"unhashable arg {a.arg}"
@@ -2323,6 +2480,25 @@ def purity_problem(fn, memo=False, tags=None):
 
 
 # ---- strict differential testing ----------------------------------------------
+def _resolve_fn_callable(ns, fn_name):
+    """Resolve `fn_name` in `ns`, falling back to zero-arg-constructible class methods (e.g. `class Solution:`)."""
+    if ns is None or not fn_name:
+        return None
+    f = ns.get(fn_name)
+    if callable(f) and not isinstance(f, type):
+        return f
+    for k, cls_obj in list(ns.items()):
+        if isinstance(cls_obj, type) and not k.startswith("__") and hasattr(cls_obj, fn_name):
+            meth = getattr(cls_obj, fn_name, None)
+            if callable(meth):
+                try:
+                    cls_obj()
+                except Exception:
+                    continue
+                return lambda *args, _c=cls_obj, _m=fn_name: getattr(_c(), _m)(*args)
+    return None
+
+
 def _run_isolated(f, args):
     """call f(*args) with stdout captured; never raises"""
     buf = io.StringIO()
@@ -2355,7 +2531,7 @@ def differential_test(orig_code, new_code, fn_name, tags, n_tests=120, int_cap=N
         st["msg"] = "failed to load module"
         st["inconclusive"] = True
         return st
-    fa, fb = na.get(fn_name), nb.get(fn_name)
+    fa, fb = _resolve_fn_callable(na, fn_name), _resolve_fn_callable(nb, fn_name)
     if not callable(fa) or not callable(fb):
         st["msg"] = "function missing"
         st["inconclusive"] = True
@@ -2479,12 +2655,13 @@ def _clear_caches(ns):
                 pass
 
 
-def _timed_round(f, ns, argsets, min_sample=0.004, max_reps=4000):
-    """One timed sample.  Every call gets a fresh deepcopy of its arguments (made BEFORE the timer starts,
-    so a function that mutates its input sees identical input each time) and an empty cache."""
+def _timed_round(f, ns, argsets, min_sample=0.004, max_reps=4000, copy_args=True):
+    """One timed sample.  When `copy_args` is True, every call gets a fresh deepcopy of its arguments
+    (made BEFORE the timer starts); when proven non-mutating, `argsets` is reused directly."""
     fresh, reps = [], 0
+    t_wall0 = time.perf_counter()
     while reps < max_reps:
-        batch = [copy.deepcopy(a) for a in argsets]
+        batch = [copy.deepcopy(a) for a in argsets] if copy_args else argsets
         t0 = time.perf_counter()
         _clear_caches(ns)
         for a in batch:
@@ -2492,17 +2669,23 @@ def _timed_round(f, ns, argsets, min_sample=0.004, max_reps=4000):
         dt = time.perf_counter() - t0
         fresh.append(dt)
         reps += len(batch)
-        if sum(fresh) >= min_sample:
+        if sum(fresh) >= min_sample or (copy_args and time.perf_counter() - t_wall0 >= 0.05):
             break
     return sum(fresh) / reps
 
 
 def bench_pair(fa, fb, argsets, rounds=15, warm=3, min_sample=0.004, ns_a=None, ns_b=None, budget=None):
     """15 rounds, random A/B order each round, 3 discarded warm-ups, median of per-round ratios + MAD.
-    Caches are cleared and arguments re-copied for every timed call, on both sides."""
-    for _ in range(warm):
-        fa(*copy.deepcopy(argsets[0]))
-        fb(*copy.deepcopy(argsets[0]))
+    Caches are cleared and arguments re-copied (when mutated) for every timed call, on both sides."""
+    mutates = False
+    for idx in range(min(warm, max(1, len(argsets)))):
+        ref = argsets[idx % len(argsets)]
+        ca = copy.deepcopy(ref)
+        cb = copy.deepcopy(ref)
+        fa(*ca)
+        fb(*cb)
+        if not strict_equal(ca, ref) or not strict_equal(cb, ref):
+            mutates = True
     _clear_caches(ns_a or {})
     _clear_caches(ns_b or {})
     ta, tb = [], []
@@ -2516,7 +2699,7 @@ def bench_pair(fa, fb, argsets, rounds=15, warm=3, min_sample=0.004, ns_a=None, 
         pair_t = 0.0
         for tag, f, ns in order:
             t0_pair = time.perf_counter()
-            t = _timed_round(f, ns or {}, argsets, min_sample)
+            t = _timed_round(f, ns or {}, argsets, min_sample, copy_args=mutates)
             pair_t += time.perf_counter() - t0_pair
             (ta if tag == "a" else tb).append(t)
         if budget is not None and len(ta) == 1 and pair_t > 0:
@@ -2577,7 +2760,7 @@ def bench_changed(orig_src, new_src, changed, fn_types, hints, sizes_by_fn, budg
     try:
         for name in changed:
             t_fn = time.perf_counter()
-            fa, fb, fa2 = na.get(name), nb.get(name), naa.get(name)
+            fa, fb, fa2 = _resolve_fn_callable(na, name), _resolve_fn_callable(nb, name), _resolve_fn_callable(naa, name)
             if not (callable(fa) and callable(fb) and callable(fa2)):
                 rows[name] = {"error": "no valid inputs (function missing from a namespace)"}
                 continue

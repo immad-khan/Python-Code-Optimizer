@@ -57,7 +57,7 @@
         <mxCell id="cls_p5_l" value="" style="line;strokeWidth=1;fillColor=none;align=left;verticalAlign=middle;spacingTop=-1;spacingLeft=3;spacingRight=3;rotatable=0;labelPosition=right;points=[];portConstraint=eastwest;strokeColor=#000000;" vertex="1" parent="cls_p5">
           <mxGeometry y="86" width="320" height="8" as="geometry" />
         </mxCell>
-        <mxCell id="cls_p5_m" value="+ run_pipeline(source, stdin, hints): str&#xa;+ consistency_check(static_cx, fit): dict&#xa;+ contest_template(source: str): str&#xa;+ bench_changed(orig_src, new_src, ...): dict&#xa;- _cx_from_rank(rank: int): Cx" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=top;spacingLeft=8;spacingRight=8;overflow=hidden;rotatable=0;points=[[0,0.5],[1,0.5]];portConstraint=eastwest;fontSize=11;" vertex="1" parent="cls_p5">
+        <mxCell id="cls_p5_m" value="+ run_pipeline(source, stdin, hints): str&#xa;+ consistency_check(static_cx, fit): dict&#xa;+ contest_template(source: str): str&#xa;+ bench_changed(orig_src, new_src, ...): dict&#xa;- _callable_defs_by_name(mod_tree): dict&#xa;- _cx_from_rank(rank: int): Cx" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=top;spacingLeft=8;spacingRight=8;overflow=hidden;rotatable=0;points=[[0,0.5],[1,0.5]];portConstraint=eastwest;fontSize=11;" vertex="1" parent="cls_p5">
           <mxGeometry y="94" width="320" height="108" as="geometry" />
         </mxCell>
 
@@ -71,7 +71,7 @@
         <mxCell id="cls_p4_l" value="" style="line;strokeWidth=1;fillColor=none;align=left;verticalAlign=middle;spacingTop=-1;spacingLeft=3;spacingRight=3;rotatable=0;labelPosition=right;points=[];portConstraint=eastwest;strokeColor=#000000;" vertex="1" parent="cls_p4">
           <mxGeometry y="152" width="330" height="8" as="geometry" />
         </mxCell>
-        <mxCell id="cls_p4_m" value="+ optimize(source, fn_types, stdout, fast, hints, stdin)&#xa;+ extract_rewrite_features(before_t, after_t, fn, rule)&#xa;- _nn_ast_profile(tree, fn_name, analyzer): tuple&#xa;- _verify_candidate(base_src, new_src, tname, ...)&#xa;- _verify_stdin_program(orig_src, cand_src, stdin, out)&#xa;- _ast_canon_sig(src: str): str" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=top;spacingLeft=8;spacingRight=8;overflow=hidden;rotatable=0;points=[[0,0.5],[1,0.5]];portConstraint=eastwest;fontSize=11;" vertex="1" parent="cls_p4">
+        <mxCell id="cls_p4_m" value="+ optimize(source, fn_types, stdout, fast, hints, stdin)&#xa;+ extract_rewrite_features(before_t, after_t, fn, rule)&#xa;- _verify_candidate(base_src, new_src, tname, ...)&#xa;- _auto_verify_zero_arg_stdin(orig_src, cand_src, fn)&#xa;- _ab_guard_stdin(cur_src, new_src, fn, seed_stdin)&#xa;- _resolve_callable_owner(tree, fn_name): str" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=top;spacingLeft=8;spacingRight=8;overflow=hidden;rotatable=0;points=[[0,0.5],[1,0.5]];portConstraint=eastwest;fontSize=11;" vertex="1" parent="cls_p4">
           <mxGeometry y="160" width="330" height="122" as="geometry" />
         </mxCell>
 

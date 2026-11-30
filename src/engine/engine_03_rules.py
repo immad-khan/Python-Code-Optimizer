@@ -676,6 +676,33 @@ def t_palindrome_general(tree, fn_types=None):
     return changes
 
 
+def _comp_elt_cannot_raise(lc: ast.ListComp) -> bool:
+    """True iff `lc.elt` cannot raise any exception not already raised by `lc.generators`."""
+    bound = set()
+    guard_exprs = set()
+    for g in lc.generators:
+        bound |= names_written(g.target)
+        for cond in g.ifs:
+            for sub in ast.walk(cond):
+                if isinstance(sub, ast.expr):
+                    guard_exprs.add(ast.unparse(sub))
+
+    def _safe(e):
+        if isinstance(e, ast.Constant):
+            return True
+        if isinstance(e, ast.Name):
+            return e.id in bound
+        if ast.unparse(e) in guard_exprs and not any(
+            isinstance(x, (ast.Call, ast.NamedExpr, ast.Yield, ast.YieldFrom, ast.Await)) for x in ast.walk(e)
+        ):
+            return True
+        if isinstance(e, (ast.Tuple, ast.List)):
+            return all(_safe(x) for x in e.elts)
+        return False
+
+    return _safe(lc.elt)
+
+
 def t_cleanup(tree):
     changes = []
     for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
@@ -686,20 +713,38 @@ def t_cleanup(tree):
                 for k, s in enumerate(lst):
                     if _enclosing_function(s) is not fn:
                         continue
+                    if isinstance(s, ast.If) and _is_guard_test(s.test):
+                        continue
                     nxt = lst[k + 1] if k + 1 < len(lst) else None
                     # K1: if X: return True / return False  -> return X
                     if (isinstance(s, ast.If) and not s.orelse and len(s.body) == 1 and isinstance(s.body[0], ast.Return)
                             and isinstance(s.body[0].value, ast.Constant) and isinstance(s.body[0].value.value, bool)
                             and isinstance(nxt, ast.Return) and isinstance(nxt.value, ast.Constant) and isinstance(nxt.value.value, bool)
                             and nxt.value.value != s.body[0].value.value):
-                        x = ast.unparse(s.test)
+                        test_copy = copy.deepcopy(s.test)
                         if s.body[0].value.value is True:
-                            expr = x if _is_boolish(s.test) else f"bool({x})"
+                            val_node = test_copy if _is_boolish(test_copy) else ast.Call(
+                                func=ast.Name(id="bool", ctx=ast.Load()), args=[test_copy], keywords=[])
                         else:
-                            expr = f"not ({x})" if not isinstance(s.test, (ast.Compare, ast.Name, ast.Call)) else f"not {x}"
-                        new = ast.parse(f"return {expr}").body[0]
+                            val_node = ast.UnaryOp(op=ast.Not(), operand=test_copy)
+                        new = ast.fix_missing_locations(ast.Return(value=val_node))
                         changes.append(("replace_pair", fn.name if fn else None, (lst, k, new), Change(
                             "Boolean branch → direct return", "`if X: return True` followed by `return False` is just `return X`.",
+                            fn.name if fn else "<module>", _stmts_src([s, nxt]), ast.unparse(new), kind="constant")))
+                        continue
+                    # K2a: `x = [safe_elt for ...]; return len(x)` -> `return sum(1 for ...)` (avoids O(k) list/tuple allocation)
+                    if (isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)
+                            and isinstance(s.value, ast.ListComp) and _comp_elt_cannot_raise(s.value)
+                            and isinstance(nxt, ast.Return) and isinstance(nxt.value, ast.Call)
+                            and is_name(nxt.value.func, "len") and len(nxt.value.args) == 1 and not nxt.value.keywords
+                            and is_name(nxt.value.args[0], s.targets[0].id)
+                            and counts.get(s.targets[0].id, 0) == 1 and _load_count(scope, s.targets[0].id) == 1):
+                        gen = ast.GeneratorExp(elt=ast.Constant(value=1), generators=copy.deepcopy(s.value.generators))
+                        new = ast.fix_missing_locations(ast.Return(value=ast.Call(
+                            func=ast.Name(id="sum", ctx=ast.Load()), args=[gen], keywords=[])))
+                        changes.append(("replace_pair", fn.name if fn else None, (lst, k, new), Change(
+                            "Count list comprehension → `sum(1 for ...)`",
+                            "Counts matching items directly in C without allocating an intermediate list or per-item tuples.",
                             fn.name if fn else "<module>", _stmts_src([s, nxt]), ast.unparse(new), kind="constant")))
                         continue
                     # K2: x = expr ; return x   (x used nowhere else)
@@ -719,8 +764,14 @@ def t_cleanup(tree):
                             and s.body[0].targets[0].id == s.orelse[0].targets[0].id):
                         vname = s.body[0].targets[0].id
                         e1, e2 = ast.unparse(s.body[0].value), ast.unparse(s.orelse[0].value)
-                        new_src = f"{vname} = {e1}" if e1 == e2 else f"{vname} = {e1} if {ast.unparse(s.test)} else {e2}"
-                        new = ast.parse(new_src).body[0]
+                        if e1 == e2:
+                            new_val = copy.deepcopy(s.body[0].value) if _pure(s.test) else ast.IfExp(
+                                test=copy.deepcopy(s.test), body=copy.deepcopy(s.body[0].value), orelse=copy.deepcopy(s.orelse[0].value))
+                        else:
+                            new_val = ast.IfExp(
+                                test=copy.deepcopy(s.test), body=copy.deepcopy(s.body[0].value), orelse=copy.deepcopy(s.orelse[0].value))
+                        new = ast.fix_missing_locations(ast.Assign(targets=[ast.Name(id=vname, ctx=ast.Store())], value=new_val))
+                        new_src = ast.unparse(new)
                         changes.append(("replace_stmt", fn.name if fn else None, (lst, k, [new]), Change(
                             "Single-assignment if/else → conditional expression",
                             f"Both branches only assign `{vname}`.",
@@ -1531,10 +1582,13 @@ def _is_guard_test(test):
         if isinstance(test.ops[0], (ast.Is, ast.IsNot)):
             if isinstance(test.comparators[0], ast.Constant) and test.comparators[0].value is None:
                 return True
-            # `type(x) is int` / `type(x) is str`
-            if isinstance(test.left, ast.Call) and isinstance(test.left.func, ast.Name) and test.left.func.id == "type" \
-                    and isinstance(test.comparators[0], ast.Constant) and isinstance(test.comparators[0].value, str):
-                return True
+            # `type(x) is int` / `type(x) is str` / `type(x) is type(y)`
+            if isinstance(test.left, ast.Call) and isinstance(test.left.func, ast.Name) and test.left.func.id == "type":
+                comp0 = test.comparators[0]
+                if isinstance(comp0, ast.Name) or (isinstance(comp0, ast.Constant) and isinstance(comp0.value, str)) or (
+                    isinstance(comp0, ast.Call) and isinstance(comp0.func, ast.Name) and comp0.func.id == "type"
+                ):
+                    return True
         if isinstance(test.ops[0], ast.Eq):
             # `type(x) == int`
             if isinstance(test.left, ast.Call) and isinstance(test.left.func, ast.Name) and test.left.func.id == "type":
@@ -3679,6 +3733,32 @@ def _run_finder(tname, tree, analyzer):
 WHOLE_FUNCTION_KINDS = {"fn_body", "decorate", "memo_guard"}
 
 
+def _only_stdio_impurity(fn_node):
+    """True iff `fn_node` is deterministic modulo stdin/stdout (`input`, `print`, `sys.stdin`, `sys.stdout`)."""
+    for n in ast.walk(fn_node):
+        if isinstance(n, (ast.Global, ast.Nonlocal)):
+            return False
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                if a.name.split(".")[0] in NONDET_MODULES:
+                    return False
+        if isinstance(n, ast.ImportFrom) and n.module and n.module.split(".")[0] in NONDET_MODULES:
+            return False
+        if isinstance(n, ast.Call):
+            f = n.func
+            if isinstance(f, ast.Name):
+                if f.id in ("open", "exec", "eval", "compile", "id", "random"):
+                    return False
+                if f.id in NONDET_CALLS and f.id != "input":
+                    return False
+            elif isinstance(f, ast.Attribute):
+                if isinstance(f.value, ast.Name) and f.value.id in NONDET_MODULES:
+                    return False
+                if f.attr in NONDET_CALLS and f.attr not in ("read", "readline", "readlines"):
+                    return False
+    return True
+
+
 def gate_candidate(tname, fn_name, tree, analyzer, fn_types, change):
     """The single decision point for skip-vs-attempt. Returns a reason string, or None to proceed.
     Used by the main loop and, identically, by the convergence check."""
@@ -3690,10 +3770,11 @@ def gate_candidate(tname, fn_name, tree, analyzer, fn_types, change):
         node = analyzer.functions.get(tgt) if tgt else tree
         if node is None:
             continue
-        # For 0-arg driver functions (`def solve(): ...`) with explicit stdin provided, allow pure inner-region rewrites
-        # while still gating whole-function / impure-region rewrites.
+        # For 0-arg driver functions (`def solve(): ...`) whose only side effects are stdin/stdout I/O,
+        # allow pure inner-region rewrites (verified either on explicit `stdin` or auto-synthesized `stdin` streams).
         check_scope = node
-        if has_stdin and tname != "memo" and isinstance(node, ast.FunctionDef) and len(node.args.args) == 0 and change.before:
+        if (tname != "memo" and isinstance(node, ast.FunctionDef) and len(_effective_fn_args(node)) == 0
+                and change.before and (has_stdin or _only_stdio_impurity(node))):
             try:
                 reg_scope = ast.parse(change.before)
                 if static_nondeterminism(reg_scope) is None and purity_problem(reg_scope, memo=False) is None:
@@ -3707,10 +3788,10 @@ def gate_candidate(tname, fn_name, tree, analyzer, fn_types, change):
         if pp:
             return pp
     tags_here = fn_types.get(fn_name) if fn_name else None
-    if tname in ("idioms", "closed_form"):
+    if tname == "closed_form" or (tname == "idioms" and "sum(" in (change.after or "")):
         tgt_node = analyzer.functions.get(fn_name) if fn_name else tree
         if isinstance(tgt_node, ast.FunctionDef):
-            ftags = dict(zip([a.arg for a in tgt_node.args.args], tags_here or []))
+            ftags = dict(zip([a.arg for a in _effective_fn_args(tgt_node)], tags_here or []))
             try:
                 region = ast.parse(change.before) if change.before else None
             except SyntaxError:
@@ -3722,7 +3803,7 @@ def gate_candidate(tname, fn_name, tree, analyzer, fn_types, change):
             ))
             accumulates_float = bool(
                 (region and any(isinstance(x, ast.Constant) and isinstance(x.value, float) for x in ast.walk(region)))
-                or any(v == "float" for v in ftags.values())
+                or any(v in ("float", "floatlist") for v in ftags.values())
                 or call_has_float)
             if accumulates_float:
                 return "may accumulate floats (sum()/closed forms change rounding)"

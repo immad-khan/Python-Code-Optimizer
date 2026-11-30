@@ -38,7 +38,7 @@
         </mxCell>
 
         <!-- Step 2: Static Analyzer & Type Inference -->
-        <mxCell id="L_s2" value="StaticAnalyzer.analyze() + infer_param_types()&#xa;(Symbolic Big-O &amp; Parameter Shapes)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+        <mxCell id="L_s2" value="StaticAnalyzer.analyze() + infer_param_types()&#xa;(Functions, Solution Methods &amp; Exp-Bound Shapes)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
           <mxGeometry x="170" y="305" width="280" height="48" as="geometry" />
         </mxCell>
 
@@ -48,7 +48,7 @@
         </mxCell>
 
         <!-- Step 4: Differential Verification -->
-        <mxCell id="L_s4" value="Differential Test on 300+ Inputs&#xa;(strict_equal + Exception Parity)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+        <mxCell id="L_s4" value="Differential Test (Args + Synthesized Stdin)&#xa;(strict_equal, IEEE-754 Float &amp; Exception Parity)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
           <mxGeometry x="170" y="461" width="280" height="48" as="geometry" />
         </mxCell>
 

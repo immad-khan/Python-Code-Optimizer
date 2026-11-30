@@ -44,6 +44,21 @@ const RULE_ALGO_LABEL: Record<string, { algo: string; phase: string }> = {
   fast_io: { algo: "sys.stdin.readline Advice", phase: "Advisory" },
 };
 
+function resolveChangeMeta(c: Change | undefined): { algo: string; phase: string } {
+  if (!c) return { algo: "", phase: "Pass" };
+  const rule = c.rule ?? "";
+  const title = c.title ?? "";
+  if (rule === "pairs") {
+    if (title.includes("3-SUM")) return { algo: "Sorted Two-Pointer 3-SUM", phase: "Algorithmic" };
+    if (title.includes("Pairwise distance")) return { algo: "Sorted Adjacent Scan", phase: "Algorithmic" };
+    if (title.includes("Duplicate detection")) return { algo: "Hash-Set Duplicate Check", phase: "Algorithmic" };
+  }
+  if (rule === "cleanup" && title.includes("Count list comprehension")) {
+    return { algo: "C Generator Count sum(1 for ...)", phase: "Cleanup" };
+  }
+  return RULE_ALGO_LABEL[rule] ?? { algo: title || rule, phase: "Pass" };
+}
+
 function shortComplex(s: string | null | undefined): string {
   if (!s) return "—";
   const idx = s.indexOf(" when ");
@@ -192,8 +207,7 @@ function SpeedupBarChart({ lanes }: { lanes: FnLaneData[] }) {
           const ratio = pf.ratio;
           const logVal = Math.max(0, Math.log10(Math.max(ratio, 1)));
           const widthPct = Math.max(2.5, Math.min(100, (logVal / scaleMaxLog) * 100));
-          const primaryRule = lane.applied[0]?.rule ?? "";
-          const algoLabel = RULE_ALGO_LABEL[primaryRule]?.algo ?? primaryRule;
+          const algoLabel = resolveChangeMeta(lane.applied[0]).algo;
 
           return (
             <div
@@ -319,10 +333,7 @@ export function TransformationGraph({ r }: { r: PipelineResult }) {
                     lane.applied.map((c, idx) => {
                       const key = `${lane.fnName}::${idx}`;
                       const isSel = selectedKey === key;
-                      const meta = RULE_ALGO_LABEL[c.rule ?? ""] ?? {
-                        algo: c.title,
-                        phase: "Pass",
-                      };
+                      const meta = resolveChangeMeta(c);
                       return (
                         <div key={key} className="flex items-center gap-1.5">
                           <ArrowConnector active />

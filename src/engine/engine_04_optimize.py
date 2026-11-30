@@ -420,6 +420,185 @@ _RULE_FAMILIES_NN = (
 )
 
 
+def _resolve_callable_owner(tree, fn_name):
+    """Map nested `FunctionDef` names (e.g. `is_prime` inside `is_multiply_prime`) to their outermost callable `FunctionDef`."""
+    if not fn_name or tree is None:
+        return fn_name
+    for top in tree.body:
+        if isinstance(top, ast.FunctionDef):
+            if top.name == fn_name:
+                return fn_name
+            for sub in ast.walk(top):
+                if isinstance(sub, ast.FunctionDef) and sub.name == fn_name:
+                    return top.name
+        elif isinstance(top, ast.ClassDef):
+            for m in top.body:
+                if isinstance(m, ast.FunctionDef):
+                    if m.name == fn_name:
+                        return fn_name
+                    for sub in ast.walk(m):
+                        if isinstance(sub, ast.FunctionDef) and sub.name == fn_name:
+                            return m.name
+    return fn_name
+
+
+def _synthesize_stdin_streams():
+    """Deterministic multi-shape competitive-programming stdin corpus for 0-arg `input()` solvers."""
+    rng = random.Random(20261128)
+    streams = []
+    # 1. Single integer `n`
+    for n in (0, 1, 2, 3, 4, 5, 7, 10, 15, 24, 36):
+        streams.append(f"{n}\n")
+    # 2. `n` followed by `n` space-separated ints (positive, signed, duplicates)
+    for n in (1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 25):
+        arr = [rng.randint(1, max(3, n)) for _ in range(n)]
+        streams.append(f"{n}\n" + " ".join(map(str, arr)) + "\n")
+        arr_s = [rng.randint(-5, 8) for _ in range(n)]
+        streams.append(f"{n}\n" + " ".join(map(str, arr_s)) + "\n")
+    # 3. `n k` followed by `n` space-separated ints
+    for n in (1, 3, 5, 8, 12, 16, 20):
+        for k in (0, 1, 2, max(1, n // 2), n):
+            arr = [rng.randint(1, 9) for _ in range(n)]
+            streams.append(f"{n} {k}\n" + " ".join(map(str, arr)) + "\n")
+    # 4. `n` followed by `n` lines of single ints or pairs
+    for n in (1, 2, 4, 6, 10):
+        lines1 = "\n".join(str(rng.randint(1, 15)) for _ in range(n))
+        streams.append(f"{n}\n{lines1}\n")
+        lines2 = "\n".join(f"{rng.randint(1, 10)} {rng.randint(1, 10)}" for _ in range(n))
+        streams.append(f"{n}\n{lines2}\n")
+    # 5. `n m` followed by two arrays or `n x m` grid
+    for n, m in ((2, 2), (3, 4), (4, 4), (5, 3), (6, 6)):
+        a1 = " ".join(str(rng.randint(1, 9)) for _ in range(n))
+        a2 = " ".join(str(rng.randint(1, 9)) for _ in range(m))
+        streams.append(f"{n} {m}\n{a1}\n{a2}\n")
+        grid = "\n".join(" ".join(str(rng.randint(0, 5)) for _ in range(m)) for _ in range(n))
+        streams.append(f"{n} {m}\n{grid}\n")
+    # 6. `T` testcases of `n` + `n` ints, `n k` + `n` ints, or `n` + string
+    for t in (1, 2, 3):
+        tc_arr = [f"{t}"]
+        tc_nk = [f"{t}"]
+        tc_str = [f"{t}"]
+        for _ in range(t):
+            nn = rng.randint(2, 8)
+            kk = rng.randint(1, nn)
+            vals = " ".join(str(rng.randint(1, 9)) for _ in range(nn))
+            s_val = "".join(rng.choice("abc01") for _ in range(nn))
+            tc_arr.extend([str(nn), vals])
+            tc_nk.extend([f"{nn} {kk}", vals])
+            tc_str.extend([str(nn), s_val])
+        streams.append("\n".join(tc_arr) + "\n")
+        streams.append("\n".join(tc_nk) + "\n")
+        streams.append("\n".join(tc_str) + "\n")
+    # 7. Strings & space-separated int lines without header
+    for s in ("a", "aba", "abcba", "aabbbcc", "101010", "hello world"):
+        streams.append(f"{s}\n")
+        streams.append(f"{len(s)}\n{s}\n")
+    for k in range(6):
+        vals = " ".join(str(rng.randint(1, 12)) for _ in range(k + 2))
+        streams.append(f"{vals}\n")
+    return streams
+
+
+def _auto_verify_zero_arg_stdin(orig_src, cand_src, fn_name, min_valid=18, budget=0.75):
+    """Differential test a 0-arg `input()` solver over synthesized `stdin` streams (checking return + stdout + exceptions)."""
+    st = {"ok": False, "run": 0, "valid": 0, "exc": 0, "msg": "", "inconclusive": False, "best_stdin": None}
+    na = load_namespace(orig_src, "__zstdin_a__")
+    nb = load_namespace(cand_src, "__zstdin_b__")
+    if na is None or nb is None:
+        st["msg"] = "failed to load module"
+        st["inconclusive"] = True
+        return st
+    fa, fb = _resolve_fn_callable(na, fn_name), _resolve_fn_callable(nb, fn_name)
+    if not callable(fa) or not callable(fb):
+        st["msg"] = "function missing"
+        st["inconclusive"] = True
+        return st
+
+    def _call_stdio(f, payload):
+        old_in, old_out = sys.stdin, sys.stdout
+        buf_out = io.StringIO()
+        sys.stdin, sys.stdout = io.StringIO(payload), buf_out
+        try:
+            return ("ok", f()), buf_out.getvalue()
+        except _Deadline:
+            raise
+        except BaseException as e:  # noqa
+            return ("exc", type(e).__name__), buf_out.getvalue()
+        finally:
+            sys.stdin, sys.stdout = old_in, old_out
+
+    t0 = time.perf_counter()
+    best_len = -1
+    for payload in _synthesize_stdin_streams():
+        if st["valid"] >= 40 or time.perf_counter() - t0 > budget:
+            break
+        try:
+            (ka, ra), outa = with_deadline(_call_stdio, 0.03)(fa, payload)
+        except _Deadline:
+            continue
+        try:
+            (kb, rb), outb = with_deadline(_call_stdio, 0.06)(fb, payload)
+        except _Deadline:
+            st["msg"] = f"optimized version timed out on stdin {payload[:40]!r}"
+            return st
+        st["run"] += 1
+        if ka == "exc" or kb == "exc":
+            if ka != kb or ra != rb:
+                st["msg"] = f"exception mismatch on stdin {payload[:40]!r}: {ka}:{ra} vs {kb}:{rb}"
+                return st
+            if outa != outb:
+                st["msg"] = f"stdout differs before exception on stdin {payload[:40]!r}"
+                return st
+            st["exc"] += 1
+            continue
+        if not _strict_returns(ra, rb):
+            st["msg"] = f"return mismatch on stdin {payload[:40]!r}: {_short(ra)} vs {_short(rb)}"
+            return st
+        if outa != outb:
+            st["msg"] = f"stdout mismatch on stdin {payload[:40]!r}: {_short(outa)} vs {_short(outb)}"
+            return st
+        st["valid"] += 1
+        if len(payload) > best_len:
+            best_len = len(payload)
+            st["best_stdin"] = payload
+
+    if st["valid"] < min_valid:
+        st["inconclusive"] = True
+        st["msg"] = f"inconclusive: only {st['valid']} valid stdin streams (need {min_valid})"
+        return st
+    st["ok"] = True
+    st["msg"] = f"verified on {st['valid']} synthesized stdin streams (+{st['exc']} exception-parity streams)"
+    return st
+
+
+def _ab_guard_stdin(cur_src, new_src, fn_name, seed_stdin):
+    """Paired A/B regression guard for 0-arg `input()` solvers using scaled `seed_stdin`."""
+    try:
+        na, nb = load_namespace(cur_src, "__sguard_a__"), load_namespace(new_src, "__sguard_b__")
+        if na is None or nb is None:
+            return None
+        fa, fb = _resolve_fn_callable(na, fn_name), _resolve_fn_callable(nb, fn_name)
+        if not callable(fa) or not callable(fb):
+            return None
+        w_fa, w_fb = _wrap_stdin_callable(fa), _wrap_stdin_callable(fb)
+        s_in, eff_n = _scale_stdin_for_bench(seed_stdin, 128)
+        try:
+            with_deadline(w_fa, 0.12)(s_in)
+        except Exception:
+            s_in, eff_n = seed_stdin, 16
+            with_deadline(w_fa, 0.12)(s_in)
+        argsets = [[s_in] for _ in range(4)]
+        row = bench_pair(w_fa, w_fb, argsets, rounds=5, warm=1, min_sample=0.003,
+                         ns_a=na, ns_b=nb, budget=0.3)
+        ratio = row.get("ratio")
+        if not ratio:
+            return None
+        return {"ratio": ratio, "noise": float(row.get("spread") or 0.0),
+                "n": eff_n, "a": row.get("a"), "b": row.get("b")}
+    except Exception:
+        return None
+
+
 def _nn_ast_profile(tree, fn_name, analyzer=None):
     if analyzer is None:
         analyzer = StaticAnalyzer(tree)
@@ -704,7 +883,7 @@ def optimize(source, fn_types, program_stdout, program_fast, hints=None, stdin="
         _pan = StaticAnalyzer(_ptree)
         for _fn in [n for n in ast.walk(_ptree) if isinstance(n, ast.FunctionDef)]:
             _nd = static_nondeterminism(_fn)
-            if _nd and not (bool((stdin or "").strip()) and len(_fn.args.args) == 0 and _nd == "input()"):
+            if _nd and not (len(_effective_fn_args(_fn)) == 0 and _nd == "input()" and (bool((stdin or "").strip()) or _only_stdio_impurity(_fn))):
                 prescan.append({"function": _fn.name, "rule": "all rules", "reason": f"non-deterministic ({_nd})"})
             if _pan.recursion_info(_fn):
                 _pp = purity_problem(_fn, memo=True, tags=fn_types.get(_fn.name))
@@ -727,12 +906,19 @@ def optimize(source, fn_types, program_stdout, program_fast, hints=None, stdin="
         local_notes = []
         ok, msg, cap, ab = True, "", orig_cap, None
         res_inconclusive = False
+        auto_seed_stdin = None
         ver = {"method": "none", "inputs": 0, "valid": 0, "exception_parity": 0}
-        if fn_name and fn_name in fn_types:
+        _base_tree_v = set_parents(ast.parse(base_src))
+        verify_fn = _resolve_callable_owner(_base_tree_v, fn_name)
+        if verify_fn and verify_fn in fn_types:
+            if verify_fn != fn_name:
+                _base_an_v = StaticAnalyzer(_base_tree_v)
+                cap = _fn_int_cap(_base_an_v, verify_fn)
+                orig_exp = _fn_is_exp(_base_an_v, verify_fn)
             res = differential_test(
-                base_src, new_src, fn_name, fn_types[fn_name], int_cap=cap,
+                base_src, new_src, verify_fn, fn_types[verify_fn], int_cap=cap,
                 slow=(0.001 if orig_exp else 0.01), hints=hints,
-                source_tree=set_parents(ast.parse(base_src)),
+                source_tree=_base_tree_v,
             )
             res_inconclusive = bool(res.get("inconclusive"))
             ok, msg = res["ok"], res["msg"]
@@ -744,7 +930,7 @@ def optimize(source, fn_types, program_stdout, program_fast, hints=None, stdin="
                 "capped": res.get("capped", False),
                 "budget_hit": res.get("budget_hit", False),
             }
-            if res["valid"] == 0 and (ok or (res_inconclusive and fn_types[fn_name] == [] and (stdin or "").strip())):
+            if res["valid"] == 0 and (ok or (res_inconclusive and fn_types[verify_fn] == [] and (stdin or "").strip())):
                 if program_fast and program_stdout.strip():
                     ok_s, v_s, exc_s, msg_s = _verify_stdin_program(base_src, new_src, stdin, program_stdout)
                     ok = ok_s
@@ -754,6 +940,19 @@ def optimize(source, fn_types, program_stdout, program_fast, hints=None, stdin="
                 elif ok:
                     ok = False
                     msg = "no valid inputs could be generated for this signature, so equivalence cannot be checked — not applied"
+            elif res["valid"] == 0 and res_inconclusive and fn_types[verify_fn] == [] and not (stdin or "").strip():
+                with _quiet():
+                    zres = _auto_verify_zero_arg_stdin(base_src, new_src, verify_fn)
+                ok = zres["ok"]
+                res_inconclusive = bool(zres.get("inconclusive"))
+                msg = zres["msg"]
+                auto_seed_stdin = zres.get("best_stdin")
+                ver = {
+                    "method": "differential testing (synthesized stdin)",
+                    "inputs": zres["run"],
+                    "valid": zres["valid"],
+                    "exception_parity": zres["exc"],
+                }
         elif program_fast and program_stdout.strip():
             ok_s, v_s, exc_s, msg_s = _verify_stdin_program(base_src, new_src, stdin, program_stdout)
             ok = ok_s
@@ -763,32 +962,43 @@ def optimize(source, fn_types, program_stdout, program_fast, hints=None, stdin="
             ok = False
             msg = "top-level rewrite cannot be verified (program is slow or prints nothing) — not applied"
 
-        if ok and fn_name and fn_name in fn_types:
+        if ok and verify_fn and verify_fn in fn_types:
+            if auto_seed_stdin is not None:
+                with _quiet():
+                    ab = _ab_guard_stdin(base_src, new_src, verify_fn, auto_seed_stdin)
+                if ab_guard_regression(ab) and tname not in PORTABLE_RULES:
+                    ok = False
+                    msg = (
+                        f"measured {1 / ab['ratio']:.2f}× SLOWER at n={ab['n']} (spread ±{ab['noise'] * 100:.1f}%) "
+                        "on synthesized stdin — rejected by the regression guard"
+                    )
+                return ok, res_inconclusive, msg, ver, ab, local_notes
+
             saved_outer_strat = dict(STRATEGY)
             if len(fn_types) > 1:
-                if fn_name not in fn_strat_cache:
+                if verify_fn not in fn_strat_cache:
                     try:
                         if "ns" not in cal_ns_cache:
                             cal_ns_cache["ns"] = load_namespace(source, "__strat_cal__")
                             cal_ns_cache["tree"] = set_parents(ast.parse(source))
-                        _fa_cal = (cal_ns_cache["ns"] or {}).get(fn_name)
+                        _fa_cal = _resolve_fn_callable(cal_ns_cache["ns"], verify_fn)
                         _t_cal = cal_ns_cache["tree"]
-                        _fn_cal = next(x for x in ast.walk(_t_cal) if isinstance(x, ast.FunctionDef) and x.name == fn_name)
-                        _tags_cal = probe_signature_prioritized(_fa_cal, fn_types[fn_name]) if callable(_fa_cal) else fn_types[fn_name]
+                        _fn_cal = next(x for x in ast.walk(_t_cal) if isinstance(x, ast.FunctionDef) and x.name == verify_fn)
+                        _tags_cal = probe_signature_prioritized(_fa_cal, fn_types[verify_fn]) if callable(_fa_cal) else fn_types[verify_fn]
                         _sh_cal = shape_map(_fn_cal, _tags_cal, source_tree=_t_cal)
                         with _quiet():
-                            fn_strat_cache[fn_name] = dict(choose_adversarial_strategy(_fa_cal, _tags_cal, exp_like=orig_exp, shapes=_sh_cal))
+                            fn_strat_cache[verify_fn] = dict(choose_adversarial_strategy(_fa_cal, _tags_cal, exp_like=orig_exp, shapes=_sh_cal))
                     except Exception:
-                        fn_strat_cache[fn_name] = dict(STRATEGY)
-                STRATEGY.update(fn_strat_cache[fn_name])
+                        fn_strat_cache[verify_fn] = dict(STRATEGY)
+                STRATEGY.update(fn_strat_cache[verify_fn])
             try:
                 with _quiet():
-                    ab = ab_guard(base_src, new_src, fn_name, fn_types[fn_name], exp_like=orig_exp)
+                    ab = ab_guard(base_src, new_src, verify_fn, fn_types[verify_fn], exp_like=orig_exp)
                 if ab_guard_regression(ab) and tname not in PORTABLE_RULES:
                     saved = dict(STRATEGY)
                     set_strategy(list="unique", secondary="half", primary="n")
                     with _quiet():
-                        ab2 = ab_guard(base_src, new_src, fn_name, fn_types[fn_name], exp_like=orig_exp)
+                        ab2 = ab_guard(base_src, new_src, verify_fn, fn_types[verify_fn], exp_like=orig_exp)
                     STRATEGY.update(saved)
                     if ab2 and ab2.get("ratio") and not ab_guard_regression(ab2):
                         local_notes.append(

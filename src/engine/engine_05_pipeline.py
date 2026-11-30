@@ -44,7 +44,8 @@ def run_pipeline(source, stdin="", hints=""):
     target_shapes = {}
     orig_points, bench_err = [], None
     fcx = None
-    if target and orig_ns is not None and callable(orig_ns.get(target)):
+    target_fn_callable = _resolve_fn_callable(orig_ns, target) if (target and orig_ns is not None) else None
+    if target and callable(target_fn_callable):
         fcx = next((f for f in static["functions"] if f["name"] == target), None)
         static_cx = _cx_from_rank(fcx["rank"]) if fcx else None
         target_unmemo_rec = False
@@ -57,7 +58,7 @@ def run_pipeline(source, stdin="", hints=""):
         _progress("bench", f"Growth benchmark of `{target}` with generated inputs ({', '.join(fn_types[target])})")
         with _quiet():
             try:
-                strat = choose_adversarial_strategy(orig_ns.get(target), fn_types[target],
+                strat = choose_adversarial_strategy(target_fn_callable, fn_types[target],
                                                     exp_like=bool((static_cx and (static_cx.e or static_cx.fact)) or target_unmemo_rec),
                                                     shapes=target_shapes)
                 out["input_strategy"] = strat
@@ -81,11 +82,23 @@ def run_pipeline(source, stdin="", hints=""):
         new_src, changes, notes, skipped = optimize(source, fn_types, r.stdout, program_fast, hints=hints, stdin=stdin)
     except Exception as e:  # noqa
         new_src, changes, notes, skipped = source, [], [f"optimizer crashed: {type(e).__name__}: {e}", traceback.format_exc()[-800:]], []
+    def _callable_defs_by_name(mod_tree):
+        out_defs = {}
+        for top in mod_tree.body:
+            if isinstance(top, ast.FunctionDef):
+                out_defs[top.name] = top
+            elif isinstance(top, ast.ClassDef):
+                for m in top.body:
+                    if isinstance(m, ast.FunctionDef):
+                        out_defs[m.name] = m
+        return out_defs
+
+    auto_stdin_seed = ""
     final_ver = {"functions": [], "ok": True}
     if not _same_code(source, new_src):
         try:
-            old_f = {n.name: ast.dump(n) for n in ast.parse(source).body if isinstance(n, ast.FunctionDef)}
-            new_f = {n.name: ast.dump(n) for n in ast.parse(new_src).body if isinstance(n, ast.FunctionDef)}
+            old_f = {k: ast.dump(v) for k, v in _callable_defs_by_name(ast.parse(source)).items()}
+            new_f = {k: ast.dump(v) for k, v in _callable_defs_by_name(ast.parse(new_src)).items()}
             for fname, tags in fn_types.items():
                 if fname in old_f and fname in new_f and old_f[fname] != new_f[fname]:
                     with _quiet():
@@ -97,6 +110,11 @@ def run_pipeline(source, stdin="", hints=""):
                         if rv.get("inconclusive") and rv["valid"] == 0 and tags == [] and (stdin or "").strip() and program_fast and r.stdout.strip():
                             ok_s, v_s, exc_s, msg_s = _verify_stdin_program(source, new_src, stdin, r.stdout)
                             rv = {"ok": ok_s, "run": v_s + exc_s, "valid": v_s, "exc": exc_s, "msg": msg_s}
+                        elif rv.get("inconclusive") and rv["valid"] == 0 and tags == [] and not (stdin or "").strip():
+                            zrv = _auto_verify_zero_arg_stdin(source, new_src, fname)
+                            rv = {"ok": zrv["ok"], "run": zrv["run"], "valid": zrv["valid"], "exc": zrv["exc"], "msg": zrv["msg"]}
+                            if zrv.get("best_stdin") and not auto_stdin_seed:
+                                auto_stdin_seed = zrv["best_stdin"]
                     final_ver["functions"].append({"name": fname, "inputs": rv["run"], "valid": rv["valid"], "exception_parity": rv["exc"], "ok": rv["ok"], "msg": rv["msg"]})
                     if not rv["ok"]:
                         final_ver["ok"] = False
@@ -106,16 +124,18 @@ def run_pipeline(source, stdin="", hints=""):
         if bad_names:
             # Revert ONLY the functions whose final form failed.  Every other function keeps its verified rewrites.
             for c in changes:
-                if c.status == "applied" and c.fn in bad_names:
+                if c.status == "applied" and (c.fn in bad_names or _resolve_callable_owner(tree, c.fn) in bad_names):
                     c.status = "rejected"
-                    bad = next(f for f in final_ver["functions"] if f["name"] == c.fn)
-                    c.message = f"reverted by the final check (original vs final `{c.fn}`): {bad['msg']}"
+                    owner_nm = c.fn if c.fn in bad_names else _resolve_callable_owner(tree, c.fn)
+                    bad = next(f for f in final_ver["functions"] if f["name"] == owner_nm)
+                    c.message = f"reverted by the final check (original vs final `{owner_nm}`): {bad['msg']}"
             try:
                 t_keep = set_parents(ast.parse(new_src))
                 t_orig = set_parents(ast.parse(source))
+                orig_defs = _callable_defs_by_name(t_orig)
+                keep_defs = _callable_defs_by_name(t_keep)
                 for nm in bad_names:
-                    o_fn = next(n for n in t_orig.body if isinstance(n, ast.FunctionDef) and n.name == nm)
-                    k_fn = next(n for n in t_keep.body if isinstance(n, ast.FunctionDef) and n.name == nm)
+                    o_fn, k_fn = orig_defs[nm], keep_defs[nm]
                     k_fn.body = copy.deepcopy(o_fn.body)
                     k_fn.decorator_list = copy.deepcopy(o_fn.decorator_list)
                 new_src = dump_src(t_keep)
@@ -193,7 +213,7 @@ def run_pipeline(source, stdin="", hints=""):
         opt_bench = {"points": [], "fit": {"label": "n/a", "r2": 0, "reliable": False}, "error": None}
         if target and orig_points:
             opt_ns = r2.namespace if (r2.ok and r2.namespace) else load_namespace(new_src)
-            if opt_ns is not None and callable(opt_ns.get(target)):
+            if opt_ns is not None and callable(_resolve_fn_callable(opt_ns, target)):
                 fcx2 = next((f for f in static2["functions"] if f["name"] == target), None)
                 scx2 = _cx_from_rank(fcx2["rank"]) if fcx2 else static_cx
                 with _quiet():
@@ -237,7 +257,8 @@ def run_pipeline(source, stdin="", hints=""):
         rows = {}
         try:
             with _quiet():
-                rows = bench_changed(source, new_src, changed_names, fn_types, hints, sizes_by_fn, budget=1.5, stdin=stdin)
+                rows = bench_changed(source, new_src, changed_names, fn_types, hints, sizes_by_fn, budget=1.5,
+                                     stdin=(stdin if (stdin or "").strip() else auto_stdin_seed))
         except Exception as e:  # noqa
             notes.append(f"per-function benchmark failed: {type(e).__name__}: {e}")
         changed_set = set(changed_names)
@@ -255,7 +276,7 @@ def run_pipeline(source, stdin="", hints=""):
 
         for nm in changed_names:
             row = rows.get(nm) or {}
-            applied_titles = [c.title for c in applied if c.fn == nm]          # ONLY this function's rewrites
+            applied_titles = [c.title for c in applied if c.fn == nm or _resolve_callable_owner(tree, c.fn) == nm]
             sk = [x for x in skipped if x["function"] == nm]
             st = static_by_fn.get(nm, {})
             static_display, cond = _static_display(nm)
