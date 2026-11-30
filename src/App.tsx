@@ -6,8 +6,6 @@ import { useOptimizer } from "./engine/useOptimizer";
 
 export default function App() {
   const [code, setCode] = useState("");
-  const [hints, setHints] = useState("");
-  const [stdin, setStdin] = useState("");
 
   const { status, statusMessage, log, result, error, elapsed, analyze, cancel } = useOptimizer();
   const running = status === "running";
@@ -62,7 +60,7 @@ export default function App() {
               {running
                 ? `Running… ${(elapsed / 1000).toFixed(1)}s`
                 : status === "ready"
-                ? "Python 3.12 (Wasm)"
+                ? "Ready"
                 : statusMessage}
             </span>
           </div>
@@ -88,39 +86,10 @@ export default function App() {
             <CodeEditor
               value={code}
               onChange={setCode}
-              onRun={() => canRun && analyze(code, hints, stdin)}
+              onRun={() => canRun && analyze(code)}
               placeholder={"# Paste Python code here.\n# Press Ctrl/Cmd + Enter to optimize."}
               minHeight={380}
             />
-
-            <div className="grid gap-3 sm:grid-cols-2">
-              <label className="text-xs font-semibold text-slate-700">
-                Test Hints <span className="font-normal text-slate-400">(optional seed calls)</span>
-                <textarea
-                  value={hints}
-                  onChange={(e) => setHints(e.target.value)}
-                  placeholder={"solve([1, 2, 3], 5)\ncount_pairs([3, 1], -2)"}
-                  spellCheck={false}
-                  className="mt-1.5 h-16 w-full resize-y rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 font-mono text-[12px] text-slate-800 placeholder:text-slate-400 outline-none focus:border-violet-400 focus:bg-white"
-                />
-              </label>
-              <label className="text-xs font-semibold text-slate-700">
-                Program Stdin <span className="font-normal text-slate-400">(optional)</span>
-                <textarea
-                  value={stdin}
-                  onChange={(e) => setStdin(e.target.value)}
-                  placeholder={"5 6\n1 5 3 3 3"}
-                  spellCheck={false}
-                  className="mt-1.5 h-16 w-full resize-y rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 font-mono text-[12px] text-slate-800 placeholder:text-slate-400 outline-none focus:border-violet-400 focus:bg-white"
-                />
-              </label>
-            </div>
-
-            {result?.stdin_hint && (
-              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-800">
-                Note: {result.stdin_hint}
-              </div>
-            )}
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
               {running ? (
@@ -132,7 +101,7 @@ export default function App() {
                 </button>
               ) : (
                 <button
-                  onClick={() => analyze(code, hints, stdin)}
+                  onClick={() => analyze(code)}
                   disabled={!canRun}
                   className="veriflow-btn rounded-full px-6 py-2 text-sm font-semibold text-white transition disabled:cursor-not-allowed disabled:opacity-40"
                 >
