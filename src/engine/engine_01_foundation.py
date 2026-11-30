@@ -2528,46 +2528,60 @@ def bench_changed(orig_src, new_src, changed, fn_types, hints, sizes_by_fn, budg
                 except Exception as e:  # noqa
                     rows[name] = {"error": f"no valid inputs ({type(e).__name__})"}
                 continue
+            _fn_exp = False
             try:
                 _full_t = set_parents(ast.parse(orig_src))
+                _full_an = StaticAnalyzer(_full_t)
                 _fn = next(x for x in ast.walk(_full_t) if isinstance(x, ast.FunctionDef) and x.name == name)
                 _shapes = shape_map(_fn, tags, source_tree=_full_t)     # the same shapes the differential tests use
+                _fcx = _full_an.function_cost(name)
+                _fn_exp = bool((_fcx and (_fcx.e or _fcx.fact)) or (_full_an.recursion_info(_fn) and not _full_an.is_memoized(_fn)))
             except Exception:
                 _shapes = {}
-            sizes = sorted({int(x) for x in (sizes_by_fn.get(name) or [64, 256, 1024]) if 0 < int(x) <= 4096}) or [64]
-            size = None
-            for cand in sizes:
-                if time.perf_counter() - t_fn > budget * 0.6:
-                    break
-                try:
-                    t0_c = time.perf_counter()
-                    with_deadline(fa, 0.4)(*copy.deepcopy(make_args(tags, cand, 4242, _shapes)))
-                    dt_c = time.perf_counter() - t0_c
-                    size = cand
-                    if cand >= (1024 if dt_c < 0.0001 else 128):
-                        break
-                except (Exception, _Deadline):
-                    continue
-            if size is None:
-                rows[name] = {"error": "no valid inputs (every generated input raised)"}
-                continue
-            if time.perf_counter() - t_fn > budget * 0.75:
-                rows[name] = {"error": "time budget"}
-                continue
+            saved_strat = dict(STRATEGY)
             try:
-                argsets = [make_args(tags, size, 1000 + size + j, _shapes) for j in range(4)]
-                left = max(0.3, budget - (time.perf_counter() - t_fn))
-                row = bench_pair(fa, fb, argsets, rounds=15, ns_a=na, ns_b=nb, budget=left * 0.6)
-                if time.perf_counter() - t_fn > budget:
+                if len(fn_types) > 1 and name not in sizes_by_fn:
+                    try:
+                        choose_adversarial_strategy(fa, tags, exp_like=_fn_exp, shapes=_shapes)
+                    except Exception:
+                        pass
+                default_sizes = [12, 16, 19] if _fn_exp else [64, 256, 1024]
+                sizes = sorted({int(x) for x in (sizes_by_fn.get(name) or default_sizes) if 0 < int(x) <= 4096}) or [64]
+                size = None
+                for cand in sizes:
+                    if time.perf_counter() - t_fn > budget * 0.6:
+                        break
+                    try:
+                        t0_c = time.perf_counter()
+                        with_deadline(fa, 0.4)(*copy.deepcopy(make_args(tags, cand, 4242, _shapes)))
+                        dt_c = time.perf_counter() - t0_c
+                        size = cand
+                        if cand >= (1024 if dt_c < 0.0001 else 128):
+                            break
+                    except (Exception, _Deadline):
+                        continue
+                if size is None:
+                    rows[name] = {"error": "no valid inputs (every generated input raised)"}
+                    continue
+                if time.perf_counter() - t_fn > budget * 0.75:
                     rows[name] = {"error": "time budget"}
                     continue
-                left = max(0.2, budget - (time.perf_counter() - t_fn))
-                aa = bench_pair(fa, fa2, argsets, rounds=7, ns_a=na, ns_b=naa, budget=left * 0.7)
-                rows[name] = {"n": size, **row, "aa": aa, "aa_dev": abs((aa.get("ratio") or 1.0) - 1.0)}
-            except _Deadline:
-                rows[name] = {"error": "time budget"}
-            except Exception as e:  # noqa
-                rows[name] = {"error": f"measurement failed: {type(e).__name__}"}
+                try:
+                    argsets = [make_args(tags, size, 1000 + size + j, _shapes) for j in range(4)]
+                    left = max(0.3, budget - (time.perf_counter() - t_fn))
+                    row = bench_pair(fa, fb, argsets, rounds=15, ns_a=na, ns_b=nb, budget=left * 0.6)
+                    if time.perf_counter() - t_fn > budget:
+                        rows[name] = {"error": "time budget"}
+                        continue
+                    left = max(0.2, budget - (time.perf_counter() - t_fn))
+                    aa = bench_pair(fa, fa2, argsets, rounds=7, ns_a=na, ns_b=naa, budget=left * 0.7)
+                    rows[name] = {"n": size, **row, "aa": aa, "aa_dev": abs((aa.get("ratio") or 1.0) - 1.0)}
+                except _Deadline:
+                    rows[name] = {"error": "time budget"}
+                except Exception as e:  # noqa
+                    rows[name] = {"error": f"measurement failed: {type(e).__name__}"}
+            finally:
+                STRATEGY.update(saved_strat)
     finally:
         gc.enable()
     return rows
