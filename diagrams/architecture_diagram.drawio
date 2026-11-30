@@ -1,0 +1,140 @@
+<mxfile host="app.diagrams.net" modified="2026-11-28T21:00:00.000Z" agent="VeriFlow" version="24.7.17" type="device">
+  <diagram id="veriflow-software-arch" name="Software Architecture Diagram">
+    <mxGraphModel dx="1420" dy="960" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1220" pageHeight="940" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+
+        <!-- Actors on Left -->
+        <mxCell id="actor_dev" value="Developer" style="shape=umlActor;verticalLabelPosition=bottom;verticalAlign=top;html=1;outlineConnect=0;strokeColor=#000000;fillColor=#FFFFFF;fontColor=#000000;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="70" y="130" width="40" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="actor_cli" value="CLI / Test Runner" style="shape=umlActor;verticalLabelPosition=bottom;verticalAlign=top;html=1;outlineConnect=0;strokeColor=#000000;fillColor=#FFFFFF;fontColor=#000000;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="70" y="290" width="40" height="75" as="geometry" />
+        </mxCell>
+
+        <!-- Outer System Boundary -->
+        <mxCell id="sys_box" value="" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry x="180" y="40" width="980" height="830" as="geometry" />
+        </mxCell>
+        <mxCell id="sys_title" value="&lt;b&gt;VeriFlow: Python Code Optimizer&lt;/b&gt;" style="text;html=1;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;whiteSpace=wrap;fontSize=15;fontColor=#000000;" vertex="1" parent="1">
+          <mxGeometry x="470" y="50" width="400" height="28" as="geometry" />
+        </mxCell>
+
+        <!-- Layer 1: Presentation Layer -->
+        <mxCell id="layer_pres" value="" style="rounded=1;arcSize=6;whiteSpace=wrap;html=1;fillColor=#F2F2F2;strokeColor=#333333;strokeWidth=1.3;" vertex="1" parent="1">
+          <mxGeometry x="220" y="90" width="900" height="125" as="geometry" />
+        </mxCell>
+        <mxCell id="lbl_pres" value="Presentation Layer" style="text;html=1;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;fontSize=12;fontStyle=1;fontColor=#111111;" vertex="1" parent="1">
+          <mxGeometry x="236" y="96" width="220" height="24" as="geometry" />
+        </mxCell>
+        <mxCell id="lbl_pres_brand" value="&lt;b&gt;VeriFlow Web Workspace (App.tsx)&lt;/b&gt;" style="text;html=1;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontSize=13;fontColor=#000000;" vertex="1" parent="1">
+          <mxGeometry x="510" y="96" width="320" height="24" as="geometry" />
+        </mxCell>
+
+        <mxCell id="p_editor" value="Python Code Editor&lt;br&gt;&amp;amp; Hints Input" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+          <mxGeometry x="245" y="135" width="195" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="p_graph" value="AST Transformation&lt;br&gt;&amp;amp; Speedup Graphs" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+          <mxGeometry x="463" y="135" width="195" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="p_growth" value="Empirical Growth&lt;br&gt;Curve Chart (OLS)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+          <mxGeometry x="681" y="135" width="195" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="p_diff" value="Unified Code Diff&lt;br&gt;&amp;amp; Verification Log" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+          <mxGeometry x="899" y="135" width="195" height="60" as="geometry" />
+        </mxCell>
+
+        <!-- Layer 2: Execution Bridge & Runtime Layer -->
+        <mxCell id="layer_ui" value="" style="rounded=1;arcSize=6;whiteSpace=wrap;html=1;fillColor=#F2F2F2;strokeColor=#333333;strokeWidth=1.3;" vertex="1" parent="1">
+          <mxGeometry x="220" y="255" width="900" height="125" as="geometry" />
+        </mxCell>
+        <mxCell id="lbl_ui" value="Runtime &amp; Bridge Layer" style="text;html=1;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;fontSize=12;fontStyle=1;fontColor=#111111;" vertex="1" parent="1">
+          <mxGeometry x="236" y="261" width="240" height="24" as="geometry" />
+        </mxCell>
+
+        <mxCell id="u_hook" value="useOptimizer Hook&lt;br&gt;(State &amp;amp; Timeout Guard)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+          <mxGeometry x="245" y="300" width="195" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="u_worker" value="Pyodide Web Worker&lt;br&gt;(pyodide.worker.ts)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+          <mxGeometry x="463" y="300" width="195" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="u_wasm" value="CPython 3.12 Runtime&lt;br&gt;(WebAssembly Sandbox)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+          <mxGeometry x="681" y="300" width="195" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="u_cli" value="CLI Pipeline Runner&lt;br&gt;(src/engine/engine.py)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+          <mxGeometry x="899" y="300" width="195" height="60" as="geometry" />
+        </mxCell>
+
+        <!-- Layer 3: Business / Compiler & Neural Optimization Layer -->
+        <mxCell id="layer_biz" value="" style="rounded=1;arcSize=6;whiteSpace=wrap;html=1;fillColor=#F2F2F2;strokeColor=#333333;strokeWidth=1.3;" vertex="1" parent="1">
+          <mxGeometry x="220" y="420" width="900" height="135" as="geometry" />
+        </mxCell>
+        <mxCell id="lbl_biz" value="Optimization &amp; Verification Layer (Business Layer)" style="text;html=1;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;fontSize=12;fontStyle=1;fontColor=#111111;" vertex="1" parent="1">
+          <mxGeometry x="236" y="426" width="360" height="24" as="geometry" />
+        </mxCell>
+
+        <mxCell id="b_static" value="Static Complexity &amp;amp;&lt;br&gt;Adversarial Input Synthesis&lt;br&gt;(engine_01_foundation)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="245" y="465" width="195" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="b_rules" value="36 Deterministic AST&lt;br&gt;Rewrite Passes (5 Phases)&lt;br&gt;(engine_02 / engine_03)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="463" y="465" width="195" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="b_neural" value="Neural Cost Model &amp;amp;&lt;br&gt;Beam Search (Width = 2)&lt;br&gt;(engine_04_optimize)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="681" y="465" width="195" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="b_verif" value="Differential Equivalence &amp;amp;&lt;br&gt;Interleaved A/B Referee&lt;br&gt;(engine_02 / engine_05)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="899" y="465" width="195" height="70" as="geometry" />
+        </mxCell>
+
+        <!-- Layer 4: Model Weights & Data Artifact Layer -->
+        <mxCell id="layer_data" value="" style="rounded=1;arcSize=6;whiteSpace=wrap;html=1;fillColor=#F2F2F2;strokeColor=#333333;strokeWidth=1.3;" vertex="1" parent="1">
+          <mxGeometry x="220" y="595" width="900" height="120" as="geometry" />
+        </mxCell>
+        <mxCell id="lbl_data" value="Model Weights &amp; Empirical Dataset Layer" style="text;html=1;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;fontSize=12;fontStyle=1;fontColor=#111111;" vertex="1" parent="1">
+          <mxGeometry x="236" y="601" width="320" height="24" as="geometry" />
+        </mxCell>
+
+        <mxCell id="d_embed" value="Embedded Float32 Weights&lt;br&gt;(_NEURAL_WEIGHTS_B64, 6,434 params)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="250" y="638" width="260" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="d_ckpt" value="Offline Trained Checkpoint&lt;br&gt;(ml/cost_model_weights.json)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="540" y="638" width="260" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="d_jsonl" value="CPython Benchmark Corpus&lt;br&gt;(ml/data/rewrite_cost_dataset.jsonl)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="830" y="638" width="260" height="58" as="geometry" />
+        </mxCell>
+
+        <!-- Artifact Store Cylinder -->
+        <mxCell id="db_store" value="Repository Artifact&lt;br&gt;&amp;amp; Weight Store" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=12;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="605" y="755" width="130" height="90" as="geometry" />
+        </mxCell>
+
+        <!-- Caption -->
+        <mxCell id="fig_cap" value="Figure 3.1: VeriFlow Optimizer: Software Architecture Diagram" style="text;html=1;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontSize=13;fontColor=#000000;" vertex="1" parent="1">
+          <mxGeometry x="410" y="885" width="460" height="30" as="geometry" />
+        </mxCell>
+
+        <!-- Inter-Layer & Actor Connections -->
+        <mxCell id="edge_actor1" style="endArrow=none;html=1;strokeColor=#000000;strokeWidth=1.2;" edge="1" parent="1" source="actor_dev" target="layer_pres">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge_actor2" style="endArrow=none;html=1;strokeColor=#000000;strokeWidth=1.2;" edge="1" parent="1" source="actor_cli" target="layer_ui">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge_l1_l2" style="endArrow=block;endFill=1;html=1;strokeColor=#000000;strokeWidth=1.4;" edge="1" parent="1" source="layer_pres" target="layer_ui">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge_l2_l3" style="endArrow=block;endFill=1;html=1;strokeColor=#000000;strokeWidth=1.4;" edge="1" parent="1" source="layer_ui" target="layer_biz">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge_l3_l4" style="endArrow=block;endFill=1;html=1;strokeColor=#000000;strokeWidth=1.4;" edge="1" parent="1" source="layer_biz" target="layer_data">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge_l4_db" style="endArrow=block;endFill=1;html=1;strokeColor=#000000;strokeWidth=1.3;" edge="1" parent="1" source="layer_data" target="db_store">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
