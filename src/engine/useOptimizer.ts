@@ -46,7 +46,7 @@ export function useOptimizer() {
           break;
         case "ready":
           setStatus("ready");
-          setStatusMessage("Engine ready — CPython 3.12 (WebAssembly)");
+          setStatusMessage("Engine ready");
           break;
         case "progress":
           pushLog(m.data.stage, m.data.message, m.data.payload);
