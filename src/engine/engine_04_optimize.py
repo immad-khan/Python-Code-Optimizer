@@ -711,6 +711,8 @@ def optimize(source, fn_types, program_stdout, program_fast, hints=None, stdin="
     rejected_keys = set()
     skipped_keys = set()
     applied_keys = set()
+    fn_strat_cache = {}
+    cal_ns_cache = {}
 
     def _verify_candidate(base_src, new_src, tname, kind, fn_name, change, orig_cap, orig_exp):
         local_notes = []
@@ -753,26 +755,46 @@ def optimize(source, fn_types, program_stdout, program_fast, hints=None, stdin="
             msg = "top-level rewrite cannot be verified (program is slow or prints nothing) — not applied"
 
         if ok and fn_name and fn_name in fn_types:
-            with _quiet():
-                ab = ab_guard(base_src, new_src, fn_name, fn_types[fn_name], exp_like=orig_exp)
-            if ab_guard_regression(ab) and tname not in PORTABLE_RULES:
-                saved = dict(STRATEGY)
-                set_strategy(list="unique", secondary="half", primary="n")
+            saved_outer_strat = dict(STRATEGY)
+            if len(fn_types) > 1:
+                if fn_name not in fn_strat_cache:
+                    try:
+                        if "ns" not in cal_ns_cache:
+                            cal_ns_cache["ns"] = load_namespace(source, "__strat_cal__")
+                            cal_ns_cache["tree"] = set_parents(ast.parse(source))
+                        _fa_cal = (cal_ns_cache["ns"] or {}).get(fn_name)
+                        _t_cal = cal_ns_cache["tree"]
+                        _fn_cal = next(x for x in ast.walk(_t_cal) if isinstance(x, ast.FunctionDef) and x.name == fn_name)
+                        _tags_cal = probe_signature_prioritized(_fa_cal, fn_types[fn_name]) if callable(_fa_cal) else fn_types[fn_name]
+                        _sh_cal = shape_map(_fn_cal, _tags_cal, source_tree=_t_cal)
+                        with _quiet():
+                            fn_strat_cache[fn_name] = dict(choose_adversarial_strategy(_fa_cal, _tags_cal, exp_like=orig_exp, shapes=_sh_cal))
+                    except Exception:
+                        fn_strat_cache[fn_name] = dict(STRATEGY)
+                STRATEGY.update(fn_strat_cache[fn_name])
+            try:
                 with _quiet():
-                    ab2 = ab_guard(base_src, new_src, fn_name, fn_types[fn_name], exp_like=orig_exp)
-                STRATEGY.update(saved)
-                if ab2 and ab2.get("ratio") and not ab_guard_regression(ab2):
-                    local_notes.append(
-                        f"{change.title}: slower on the worst-case input shape ({1 / ab['ratio']:.2f}× slower) "
-                        f"but {ab2['ratio']:.2f}× faster on the default shape — kept"
-                    )
-                    ab = ab2
-                else:
-                    ok = False
-                    msg = (
-                        f"measured {1 / ab['ratio']:.2f}× SLOWER at n={ab['n']} (spread ±{ab['noise'] * 100:.1f}%) "
-                        "on both the worst-case and default input shapes — rejected by the regression guard"
-                    )
+                    ab = ab_guard(base_src, new_src, fn_name, fn_types[fn_name], exp_like=orig_exp)
+                if ab_guard_regression(ab) and tname not in PORTABLE_RULES:
+                    saved = dict(STRATEGY)
+                    set_strategy(list="unique", secondary="half", primary="n")
+                    with _quiet():
+                        ab2 = ab_guard(base_src, new_src, fn_name, fn_types[fn_name], exp_like=orig_exp)
+                    STRATEGY.update(saved)
+                    if ab2 and ab2.get("ratio") and not ab_guard_regression(ab2):
+                        local_notes.append(
+                            f"{change.title}: slower on the worst-case input shape ({1 / ab['ratio']:.2f}× slower) "
+                            f"but {ab2['ratio']:.2f}× faster on the default shape — kept"
+                        )
+                        ab = ab2
+                    else:
+                        ok = False
+                        msg = (
+                            f"measured {1 / ab['ratio']:.2f}× SLOWER at n={ab['n']} (spread ±{ab['noise'] * 100:.1f}%) "
+                            "on both the worst-case and default input shapes — rejected by the regression guard"
+                        )
+            finally:
+                STRATEGY.update(saved_outer_strat)
         return ok, res_inconclusive, msg, ver, ab, local_notes
 
     for outer in range(3):

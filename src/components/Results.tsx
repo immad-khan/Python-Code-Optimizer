@@ -3,6 +3,7 @@ import type { Change, PipelineResult, RuleInfo, Variant } from "../engine/types"
 import { CodeBlock } from "./CodeEditor";
 import { DiffView } from "./DiffView";
 import { fmtMs, fmtN, GrowthChart } from "./GrowthChart";
+import { TransformationGraph } from "./TransformationGraph";
 
 /* ------------------------------------------------------------------ error boundary */
 export class ResultsBoundary extends Component<{ children: ReactNode; resetKey?: string }, { error: Error | null }> {
@@ -465,7 +466,7 @@ export function Results({ r }: { r: PipelineResult }) {
 
       {/* Segmented Navigation */}
       <div className="flex flex-wrap items-center gap-1 rounded-2xl border border-slate-200/80 bg-slate-100/80 p-1 text-xs">
-        {btn("report", "Report")}
+        {btn("report", "Graph & Report")}
         {btn("overview", "Overview & Growth")}
         {btn("transforms", `Transformations (${changes.length})`)}
         {btn("skipped", `Skipped (${skipped.length})`)}
@@ -475,6 +476,7 @@ export function Results({ r }: { r: PipelineResult }) {
 
       {tab === "report" && (
         <section className="space-y-3">
+          <TransformationGraph r={r} />
           <ReportTable rows={report} />
           <div className="veriflow-card rounded-2xl px-4 py-3 text-xs text-slate-600">
             <b className="text-slate-900">Verification:</b>{" "}

@@ -255,6 +255,100 @@ def test_zero_llm_and_zero_preset_examples_in_codebase():
     assert "EXAMPLES" not in app_tsx
 
 
+def test_nine_function_suite_end_to_end():
+    src = """def t1_bubble(arr):
+    n = len(arr)
+    for i in range(n - 1):
+        for j in range(n - 1 - i):
+            if arr[j] > arr[j + 1]:
+                arr[j], arr[j + 1] = arr[j + 1], arr[j]
+    return arr
+
+def t2_duplicates(arr):
+    seen = []
+    for x in arr:
+        if x not in seen:
+            seen.append(x)
+    return seen
+
+def t3_fib(n):
+    if n < 2:
+        return n
+    return t3_fib(n - 1) + t3_fib(n - 2)
+
+def t4_string_concat(n):
+    s = ""
+    for i in range(n):
+        s = s + str(i) + ","
+    return s
+
+def t5_sum_loop(n):
+    total = 0
+    for i in range(n):
+        total = total + i * i
+    return total
+
+def t6_primes(n):
+    res = []
+    for num in range(2, n):
+        is_p = True
+        for d in range(2, num):
+            if num % d == 0:
+                is_p = False
+                break
+        if is_p:
+            res.append(num)
+    return res
+
+def t7_two_sum(arr, target):
+    for i in range(len(arr)):
+        for j in range(i + 1, len(arr)):
+            if arr[i] + arr[j] == target:
+                return (i, j)
+    return None
+
+def t8_list_build(n):
+    res = []
+    for i in range(n):
+        if i % 2 == 0:
+            res.append(i * 2)
+    return res
+
+def t9_count_words(words):
+    counts = {}
+    for w in words:
+        if w in counts:
+            counts[w] = counts[w] + 1
+        else:
+            counts[w] = 1
+    return counts
+"""
+    res = json.loads(engine.run_pipeline(src))
+    assert res["ok"] and res["changed"]
+    assert res["changed_count"] == 9, (res["changed_count"], [r["function"] for r in res["report"]])
+    assert res["gate"]["converged"] is True
+
+    by_fn = {r["function"]: r for r in res["report"]}
+    assert by_fn["t5_sum_loop"]["static_after"] == "O(1)", by_fn["t5_sum_loop"]
+    assert by_fn["t5_sum_loop"]["ratio"] > 5.0, by_fn["t5_sum_loop"]
+    assert by_fn["t6_primes"]["ratio"] > 5.0, by_fn["t6_primes"]
+    assert by_fn["t7_two_sum"]["ratio"] > 5.0, by_fn["t7_two_sum"]
+
+    ns_o, ns_n = {}, {}
+    exec(src, ns_o)
+    exec(res["optimized"]["code"], ns_n)
+
+    for k in (-3, 0, 1, 2, 3, 4, 5, 30, 100):
+        assert engine.strict_equal(ns_o["t5_sum_loop"](k), ns_n["t5_sum_loop"](k))
+        assert engine.strict_equal(ns_o["t6_primes"](k), ns_n["t6_primes"](k))
+
+    for arr, tgt in (([2, 7, 11, 15], 9), ([3, 3, 3], 6), ([1, 2, 3, 4], 99), ([], 0)):
+        assert engine.strict_equal(ns_o["t7_two_sum"](arr, tgt), ns_n["t7_two_sum"](arr, tgt))
+
+    for w_in in ([], ["a", "b", "a", "c", "a"], "abracadabra", {"x": 5, "y": 9}):
+        assert engine.strict_equal(ns_o["t9_count_words"](w_in), ns_n["t9_count_words"](w_in))
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

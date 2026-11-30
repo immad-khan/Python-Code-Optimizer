@@ -410,13 +410,162 @@ for {first}_v in {A}:
 
 
 # ---- T3: primality trial division up to sqrt ---------------------------------
+def _is_mod_zero_test(test_node, num_name, div_name):
+    return (
+        isinstance(test_node, ast.Compare)
+        and len(test_node.ops) == 1
+        and isinstance(test_node.ops[0], ast.Eq)
+        and len(test_node.comparators) == 1
+        and is_const_int(test_node.comparators[0])
+        and test_node.comparators[0].value == 0
+        and isinstance(test_node.left, ast.BinOp)
+        and isinstance(test_node.left.op, ast.Mod)
+        and is_name(test_node.left.left, num_name)
+        and is_name(test_node.left.right, div_name)
+    )
+
+
+def _match_inner_prime_loop(outer_body, num_name, acc_name, mode):
+    """Match either flag-based or `for ... else` inner primality check inside `for num in ...:`."""
+    def _valid_div_for(lp):
+        if not (isinstance(lp, ast.For) and isinstance(lp.target, ast.Name)):
+            return None
+        it = lp.iter
+        if not (isinstance(it, ast.Call) and is_name(it.func, "range") and len(it.args) == 2 and not it.keywords):
+            return None
+        if not (is_const_int(it.args[0]) and it.args[0].value == 2):
+            return None
+        hi_s = ast.unparse(it.args[1])
+        if hi_s not in (num_name, f"{num_name} - 1", f"{num_name} // 2 + 1"):
+            return None
+        return lp.target.id
+
+    def _matches_acc_action(stmt):
+        if mode == "list":
+            return (
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Call)
+                and call_name(stmt.value) == ".append"
+                and is_name(stmt.value.func.value, acc_name)
+                and len(stmt.value.args) == 1
+                and not stmt.value.keywords
+                and is_name(stmt.value.args[0], num_name)
+            )
+        if mode == "count":
+            if isinstance(stmt, ast.AugAssign) and is_name(stmt.target, acc_name) and isinstance(stmt.op, ast.Add):
+                return is_const_int(stmt.value) and stmt.value.value == 1
+            if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and is_name(stmt.targets[0], acc_name)
+                    and isinstance(stmt.value, ast.BinOp) and isinstance(stmt.value.op, ast.Add)):
+                return (
+                    (is_name(stmt.value.left, acc_name) and is_const_int(stmt.value.right) and stmt.value.right.value == 1)
+                    or (is_name(stmt.value.right, acc_name) and is_const_int(stmt.value.left) and stmt.value.left.value == 1)
+                )
+        return False
+
+    # Shape A: is_p = True; for d in range(2, num): if num % d == 0: is_p = False; break; if is_p: res.append(num)
+    if len(outer_body) == 3:
+        s0, s1, s2 = outer_body
+        if (isinstance(s0, ast.Assign) and len(s0.targets) == 1 and isinstance(s0.targets[0], ast.Name)
+                and isinstance(s0.value, ast.Constant) and s0.value.value is True):
+            flag_name = s0.targets[0].id
+            div_name = _valid_div_for(s1)
+            if div_name and not s1.orelse and len(s1.body) == 1 and isinstance(s1.body[0], ast.If) and not s1.body[0].orelse:
+                if_div = s1.body[0]
+                if _is_mod_zero_test(if_div.test, num_name, div_name) and len(if_div.body) == 2:
+                    b0, b1 = if_div.body
+                    if (isinstance(b0, ast.Assign) and len(b0.targets) == 1 and is_name(b0.targets[0], flag_name)
+                            and isinstance(b0.value, ast.Constant) and b0.value.value is False
+                            and isinstance(b1, ast.Break)):
+                        if (isinstance(s2, ast.If) and not s2.orelse and is_name(s2.test, flag_name)
+                                and len(s2.body) == 1 and _matches_acc_action(s2.body[0])):
+                            return {flag_name, div_name}, s1
+
+    # Shape B: for d in range(2, num): if num % d == 0: break; else: res.append(num)
+    if len(outer_body) == 1 and isinstance(outer_body[0], ast.For):
+        s1 = outer_body[0]
+        div_name = _valid_div_for(s1)
+        if div_name and len(s1.body) == 1 and isinstance(s1.body[0], ast.If) and not s1.body[0].orelse:
+            if_div = s1.body[0]
+            if _is_mod_zero_test(if_div.test, num_name, div_name) and len(if_div.body) == 1 and isinstance(if_div.body[0], ast.Break):
+                if len(s1.orelse) == 1 and _matches_acc_action(s1.orelse[0]):
+                    return {div_name}, s1
+    return None, None
+
+
 def t_prime_sqrt(tree):
     changes = []
+    sieve_inner_loops = set()
+
+    # 1. Nested prime enumeration / prime counting over `range(2, hi)` -> bytearray Sieve of Eratosthenes O(n log log n)
+    for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        fn = scope if isinstance(scope, ast.FunctionDef) else None
+        for _, stmts in iter_stmt_lists(scope):
+            for k in range(len(stmts) - 1):
+                init, outer = stmts[k], stmts[k + 1]
+                if not (isinstance(init, ast.Assign) and len(init.targets) == 1 and isinstance(init.targets[0], ast.Name)):
+                    continue
+                acc_name = init.targets[0].id
+                if isinstance(init.value, ast.List) and not init.value.elts:
+                    mode = "list"
+                elif is_const_int(init.value) and init.value.value == 0:
+                    mode = "count"
+                else:
+                    continue
+                if not (isinstance(outer, ast.For) and isinstance(outer.target, ast.Name) and not outer.orelse):
+                    continue
+                num_name = outer.target.id
+                aux_vars, inner_lp = _match_inner_prime_loop(outer.body, num_name, acc_name, mode)
+                if inner_lp is None:
+                    continue
+                oit = outer.iter
+                if (isinstance(oit, ast.Call) and is_name(oit.func, "range") and len(oit.args) == 2 and not oit.keywords
+                        and is_const_int(oit.args[0]) and oit.args[0].value == 2 and _pure(oit.args[1])
+                        and acc_name not in node_names(oit.args[1])):
+                    after_names = set().union(*(node_names(st) for st in stmts[k + 2:])) if k + 2 < len(stmts) else set()
+                    if ({num_name} | aux_vars) & after_names:
+                        continue
+                    used = _all_names(tree)
+                    lim_v = _fresh("_lim", used); used.add(lim_v)
+                    sv_v = _fresh("_sieve", used); used.add(sv_v)
+                    p_v = _fresh("_p", used); used.add(p_v)
+                    i_v = _fresh("_i", used); used.add(i_v)
+                    b_v = _fresh("_v", used); used.add(b_v)
+                    hi_src = ast.unparse(oit.args[1])
+                    final_expr = f"[{i_v} for {i_v}, {b_v} in enumerate({sv_v}) if {b_v}]" if mode == "list" else f"sum({sv_v})"
+                    sieve_code = (
+                        f"{lim_v} = ({hi_src}) if range(2, {hi_src}) else 2\n"
+                        f"{sv_v} = bytearray([1]) * {lim_v}\n"
+                        f"{sv_v}[0:2] = b'\\x00\\x00'\n"
+                        f"for {p_v} in range(2, math.isqrt({lim_v} - 1) + 1):\n"
+                        f"    if {sv_v}[{p_v}]:\n"
+                        f"        {sv_v}[{p_v} * {p_v}:{lim_v}:{p_v}] = bytes(({lim_v} - 1 - {p_v} * {p_v}) // {p_v} + 1)\n"
+                        f"{acc_name} = {final_expr}"
+                    )
+                    new_stmts = ast.parse(sieve_code).body
+                    sieve_inner_loops.add(id(inner_lp))
+                    changes.append(("replace_region", fn.name if fn else None, (stmts, k, 2, new_stmts, ["math"]), Change(
+                        "Nested trial-division loop → Sieve of Eratosthenes",
+                        f"Testing every `num < {hi_src}` by trial division up to `num` takes O(n²). "
+                        "A `bytearray` Sieve of Eratosthenes crosses out multiples in C-speed slice strides in O(n log log n).",
+                        fn.name if fn else "<module>", _stmts_src([init, outer]), sieve_code)))
+                else:
+                    # General outer iterable (e.g. `for num in candidates:`): tighten inner divisor loop to √num
+                    sieve_inner_loops.add(id(inner_lp))
+                    before = ast.unparse(inner_lp.iter)
+                    new_iter = ast.parse(f"range(2, math.isqrt(max({num_name}, 0)) + 1)").body[0].value
+                    changes.append(("replace_iter", fn.name if fn else None, (inner_lp, new_iter, ("math", None)), Change(
+                        "Inner primality check only up to √num",
+                        f"Checking divisors up to `math.isqrt({num_name})` replaces O(num) inner scans with O(√num).",
+                        fn.name if fn else "<module>", before, ast.unparse(new_iter))))
+
+    # 2. Standalone single-number primality check `def is_prime(n):` -> trial division up to √n
     for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
         if len(fn.args.args) != 1:
             continue
         n_name = fn.args.args[0].arg
         for lp in [x for x in ast.walk(fn) if isinstance(x, ast.For)]:
+            if id(lp) in sieve_inner_loops:
+                continue
             it = lp.iter
             if not (isinstance(it, ast.Call) and is_name(it.func, "range") and len(it.args) == 2 and is_const_int(it.args[0]) and it.args[0].value == 2):
                 continue
@@ -424,7 +573,6 @@ def t_prime_sqrt(tree):
             hi_src = ast.unparse(hi)
             if hi_src not in (n_name, f"{n_name} - 1", f"{n_name} // 2 + 1", f"{n_name} // 2"):
                 continue
-            # body has `if n % i == 0: return False`
             var = lp.target.id if isinstance(lp.target, ast.Name) else None
             if var is None:
                 continue
@@ -863,7 +1011,64 @@ def apply_shadow_set(tree, payload):
         lst.insert(idx + 1, ast.parse(f"{sname} = set() if {guard_src} else None").body[0])
 
 
-# ---- T6: list.count inside loop → Counter --------------------------------------
+def _is_dict_sub(node, d_name, w_name):
+    return isinstance(node, ast.Subscript) and is_name(node.value, d_name) and is_name(node.slice, w_name)
+
+
+def _is_exact_int_const(node, val):
+    return isinstance(node, ast.Constant) and type(node.value) is int and node.value == val
+
+
+def _is_dict_inc_one(stmt, d_name, w_name):
+    if isinstance(stmt, ast.AugAssign) and isinstance(stmt.op, ast.Add) and _is_dict_sub(stmt.target, d_name, w_name):
+        return _is_exact_int_const(stmt.value, 1)
+    if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and _is_dict_sub(stmt.targets[0], d_name, w_name)
+            and isinstance(stmt.value, ast.BinOp) and isinstance(stmt.value.op, ast.Add)):
+        l, r = stmt.value.left, stmt.value.right
+        return (_is_dict_sub(l, d_name, w_name) and _is_exact_int_const(r, 1)) or (
+            _is_dict_sub(r, d_name, w_name) and _is_exact_int_const(l, 1)
+        )
+    return False
+
+
+def _is_dict_set_int(stmt, d_name, w_name, val):
+    return (
+        isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and _is_dict_sub(stmt.targets[0], d_name, w_name)
+        and _is_exact_int_const(stmt.value, val)
+    )
+
+
+def _matches_freq_dict_body(body, d_name, w_name):
+    # Pattern 1 & 2: if w in d: d[w] += 1 else: d[w] = 1  (or `if w not in d: d[w] = 1 else: d[w] += 1`)
+    if len(body) == 1 and isinstance(body[0], ast.If) and len(body[0].body) == 1 and len(body[0].orelse) == 1:
+        t = body[0].test
+        if isinstance(t, ast.Compare) and len(t.ops) == 1 and len(t.comparators) == 1 and is_name(t.left, w_name) and is_name(t.comparators[0], d_name):
+            if isinstance(t.ops[0], ast.In):
+                return _is_dict_inc_one(body[0].body[0], d_name, w_name) and _is_dict_set_int(body[0].orelse[0], d_name, w_name, 1)
+            if isinstance(t.ops[0], ast.NotIn):
+                return _is_dict_set_int(body[0].body[0], d_name, w_name, 1) and _is_dict_inc_one(body[0].orelse[0], d_name, w_name)
+    # Pattern 3: if w not in d: d[w] = 0; d[w] += 1
+    if len(body) == 2 and isinstance(body[0], ast.If) and not body[0].orelse and len(body[0].body) == 1:
+        t = body[0].test
+        if (isinstance(t, ast.Compare) and len(t.ops) == 1 and isinstance(t.ops[0], ast.NotIn)
+                and len(t.comparators) == 1 and is_name(t.left, w_name) and is_name(t.comparators[0], d_name)):
+            if _is_dict_set_int(body[0].body[0], d_name, w_name, 0) and _is_dict_inc_one(body[1], d_name, w_name):
+                return True
+    # Pattern 4: d[w] = d.get(w, 0) + 1
+    if len(body) == 1 and isinstance(body[0], ast.Assign) and len(body[0].targets) == 1 and _is_dict_sub(body[0].targets[0], d_name, w_name):
+        v = body[0].value
+        if isinstance(v, ast.BinOp) and isinstance(v.op, ast.Add):
+            for get_cand, one_cand in ((v.left, v.right), (v.right, v.left)):
+                if (isinstance(get_cand, ast.Call) and call_name(get_cand) == ".get" and is_name(get_cand.func.value, d_name)
+                        and not get_cand.keywords and len(get_cand.args) == 2 and is_name(get_cand.args[0], w_name)
+                        and _is_exact_int_const(get_cand.args[1], 0) and _is_exact_int_const(one_cand, 1)):
+                    return True
+    return False
+
+
+# ---- T6: list.count inside loop / manual frequency dict → Counter --------------
 def t_count_counter(tree):
     changes = []
     done = set()
@@ -891,6 +1096,34 @@ def t_count_counter(tree):
             f"`{name}.count(x)` inside a loop → precomputed Counter",
             f"Each `{name}.count(...)` call scans the whole list (O(n)), so calling it inside a loop is O(n²). A `collections.Counter` built once gives O(1) frequency lookups.",
             fn.name if fn else "<module>", ast.unparse(call), f"{cname}[{ast.unparse(call.args[0])}]")))
+
+    # Manual frequency dictionary accumulation -> C-accelerated `dict(collections.Counter(iter(...)))`
+    for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        fn = scope if isinstance(scope, ast.FunctionDef) else None
+        for _, stmts in iter_stmt_lists(scope):
+            for k in range(len(stmts) - 1):
+                init, lp = stmts[k], stmts[k + 1]
+                if not (isinstance(init, ast.Assign) and len(init.targets) == 1 and isinstance(init.targets[0], ast.Name)
+                        and isinstance(init.value, ast.Dict) and len(init.value.keys) == 0):
+                    continue
+                if not (isinstance(lp, ast.For) and isinstance(lp.target, ast.Name) and not lp.orelse):
+                    continue
+                d_name, w_name = init.targets[0].id, lp.target.id
+                if d_name == w_name or d_name in node_names(lp.iter) or not _pure(lp.iter):
+                    continue
+                after_names = set().union(*(node_names(st) for st in stmts[k + 2:])) if k + 2 < len(stmts) else set()
+                if w_name in after_names:
+                    continue
+                if not _matches_freq_dict_body(lp.body, d_name, w_name):
+                    continue
+                it_src = ast.unparse(lp.iter)
+                new_code = f"{d_name} = dict(collections.Counter(iter({it_src})))"
+                new_stmts = ast.parse(new_code).body
+                changes.append(("replace_region", fn.name if fn else None, (stmts, k, 2, new_stmts, ["collections"]), Change(
+                    "Frequency-counting loop → `collections.Counter`",
+                    f"Counting element frequencies in Python bytecode performs 2–3 dict hash lookups per element; "
+                    f"`collections.Counter(iter({it_src}))` runs the entire tally inside CPython's C `_count_elements` kernel.",
+                    fn.name if fn else "<module>", _stmts_src([init, lp]), new_code)))
     return changes
 
 
@@ -1226,6 +1459,41 @@ def t_dead_len_check(tree):
     return changes
 
 
+def _strip_left_add(node, acc_name):
+    """If `node` is `acc + x` or `(acc + x) + y ...`, return the RHS AST `x` or `x + y ...`."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        if is_name(node.left, acc_name) and acc_name not in node_names(node.right):
+            return node.right
+        if is_name(node.right, acc_name) and acc_name not in node_names(node.left):
+            return node.left
+        sub = _strip_left_add(node.left, acc_name)
+        if sub is not None and acc_name not in node_names(node.right):
+            return ast.BinOp(left=sub, op=ast.Add(), right=node.right)
+    return None
+
+
+def _as_acc_update(stmt, expect_acc=None):
+    """Normalize `acc += rhs`, `acc *= rhs`, `acc = acc + rhs`, or `acc = acc * rhs` into (acc, op, rhs)."""
+    if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+        acc = stmt.target.id
+        if expect_acc is not None and acc != expect_acc:
+            return None, None, None
+        return acc, stmt.op, stmt.value
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+        acc = stmt.targets[0].id
+        if expect_acc is not None and acc != expect_acc:
+            return None, None, None
+        rhs_add = _strip_left_add(stmt.value, acc)
+        if rhs_add is not None:
+            return acc, ast.Add(), rhs_add
+        if isinstance(stmt.value, ast.BinOp) and isinstance(stmt.value.op, ast.Mult):
+            if is_name(stmt.value.left, acc) and acc not in node_names(stmt.value.right):
+                return acc, ast.Mult(), stmt.value.right
+            if is_name(stmt.value.right, acc) and acc not in node_names(stmt.value.left):
+                return acc, ast.Mult(), stmt.value.left
+    return None, None, None
+
+
 # ---- T8e: direct join for loop concatenation -----------------------------------
 def t_direct_join(tree):
     """original = '' 
@@ -1245,10 +1513,8 @@ def t_direct_join(tree):
                     if isinstance(act, ast.AugAssign) and isinstance(act.target, ast.Name) and act.target.id == var and isinstance(act.op, ast.Add):
                         rhs = act.value
                     elif isinstance(act, ast.Assign) and len(act.targets) == 1 and isinstance(act.targets[0], ast.Name) and act.targets[0].id == var:
-                        v = act.value
-                        if isinstance(v, ast.BinOp) and isinstance(v.op, ast.Add) and isinstance(v.left, ast.Name) and v.left.id == var:
-                            rhs = v.right
-                    if rhs is not None:
+                        rhs = _strip_left_add(act.value, var)
+                    if rhs is not None and var not in node_names(s2.iter):
                         loop_var = s2.target.id
                         it_src = ast.unparse(s2.iter)
                         rhs_src = ast.unparse(rhs)
@@ -1488,34 +1754,42 @@ def t_closed_form(tree):
     for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
         for _, stmts in iter_stmt_lists(scope):
             for k, s in enumerate(stmts):
-                if not (isinstance(s, ast.For) and isinstance(s.target, ast.Name) and len(s.body) == 1 and isinstance(s.body[0], ast.AugAssign) and not s.orelse):
+                if not (isinstance(s, ast.For) and isinstance(s.target, ast.Name) and len(s.body) == 1 and not s.orelse):
                     continue
                 it = s.iter
-                if not (isinstance(it, ast.Call) and is_name(it.func, "range") and 1 <= len(it.args) <= 2):
+                if not (isinstance(it, ast.Call) and is_name(it.func, "range") and 1 <= len(it.args) <= 2 and not it.keywords):
                     continue
-                aug = s.body[0]
-                if not isinstance(aug.target, ast.Name):
+                acc, op, rhs_val = _as_acc_update(s.body[0])
+                if acc is None:
                     continue
-                acc, var = aug.target.id, s.target.id
+                var = s.target.id
+                after_names = set().union(*(node_names(st) for st in stmts[k + 1:])) if k + 1 < len(stmts) else set()
+                if var in after_names or acc in node_names(it):
+                    continue
                 lo = "0" if len(it.args) == 1 else ast.unparse(it.args[0])
                 hi = ast.unparse(it.args[-1])
+                rng_call = ast.unparse(it)
                 fn = scope if isinstance(scope, ast.FunctionDef) else None
-                vsrc = ast.unparse(aug.value)
+                vsrc = ast.unparse(rhs_val)
                 new = None
-                if isinstance(aug.op, ast.Add) and vsrc == var:
-                    new = f"{acc} += ({hi} - ({lo})) * (({lo}) + {hi} - 1) // 2 if {hi} > ({lo}) else 0"
+                if isinstance(op, ast.Add) and vsrc == var:
+                    new = f"{acc} += ({hi} - ({lo})) * (({lo}) + {hi} - 1) // 2 if {rng_call} else 0"
                     title = "Arithmetic series in closed form"
                     detail = f"`sum(range({lo}, {hi}))` equals (count × (first + last)) / 2 — a constant-time formula replaces the O(n) loop."
-                elif isinstance(aug.op, ast.Add) and vsrc in (f"{var} * {var}", f"{var} ** 2") and lo in ("0", "1"):
-                    new = f"{acc} += ({hi} - 1) * {hi} * (2 * {hi} - 1) // 6 if {hi} > 1 else 0"
+                elif isinstance(op, ast.Add) and vsrc in (f"{var} * {var}", f"{var} ** 2") and lo in ("0", "1"):
+                    new = f"{acc} += ({hi} - 1) * {hi} * (2 * {hi} - 1) // 6 if {rng_call} and {hi} > 1 else 0"
                     title = "Sum of squares in closed form"
                     detail = "Σ i² = (n−1)·n·(2n−1)/6 — constant time instead of a linear loop."
-                elif isinstance(aug.op, ast.Mult) and var not in node_names(aug.value) and acc not in node_names(aug.value) and lo == "0" and _pure(aug.value):
-                    new = f"{acc} *= ({vsrc}) ** ({hi}) if {hi} > 0 else 1"
+                elif isinstance(op, ast.Add) and vsrc in (f"{var} * {var} * {var}", f"{var} ** 3") and lo in ("0", "1"):
+                    new = f"{acc} += (({hi} - 1) * {hi} // 2) ** 2 if {rng_call} and {hi} > 1 else 0"
+                    title = "Sum of cubes in closed form"
+                    detail = "Σ i³ = ((n−1)·n/2)² — Nicomachus's closed-form identity replaces the O(n) loop in O(1)."
+                elif isinstance(op, ast.Mult) and var not in node_names(rhs_val) and acc not in node_names(rhs_val) and lo == "0" and _pure(rhs_val):
+                    new = f"{acc} *= ({vsrc}) ** ({hi}) if {rng_call} else 1"
                     title = "Repeated multiplication → exponentiation"
                     detail = "Multiplying by the same factor n times is just `base ** n`, which Python computes with O(log n) squarings."
-                elif isinstance(aug.op, ast.Add) and var not in node_names(aug.value) and acc not in node_names(aug.value) and _pure(aug.value):
-                    new = f"{acc} += ({vsrc}) * ({hi} - ({lo})) if {hi} > ({lo}) else 0"
+                elif isinstance(op, ast.Add) and var not in node_names(rhs_val) and acc not in node_names(rhs_val) and _pure(rhs_val):
+                    new = f"{acc} += ({vsrc}) * ({hi} - ({lo})) if {rng_call} else 0"
                     title = "Repeated addition → multiplication"
                     detail = "Adding a loop-invariant value n times is `value * n`: O(n) → O(1)."
                 if new is None:
@@ -1569,12 +1843,13 @@ def t_idioms(tree):
                     continue
                 suffix = f" for {tgt} in {it}" + (f" if {cond}" if cond else "")
                 new = None
+                _, upd_op, upd_rhs = _as_acc_update(inner, expect_acc=acc)
                 # sum
-                if isinstance(init.value, ast.Constant) and init.value.value == 0 and isinstance(inner, ast.AugAssign) and is_name(inner.target, acc) and isinstance(inner.op, ast.Add) and acc not in node_names(inner.value):
-                    v = ast.unparse(inner.value)
-                    if not _pure(inner.value):
+                if isinstance(init.value, ast.Constant) and init.value.value == 0 and isinstance(upd_op, ast.Add) and upd_rhs is not None and acc not in node_names(upd_rhs):
+                    v = ast.unparse(upd_rhs)
+                    if not _pure(upd_rhs):
                         continue
-                    if any(isinstance(x, ast.Constant) and isinstance(x.value, float) for x in ast.walk(inner.value)):
+                    if any(isinstance(x, ast.Constant) and isinstance(x.value, float) for x in ast.walk(upd_rhs)):
                         continue
                     if v == tgt and not cond:
                         new = f"{acc} = sum({it})"
