@@ -1,6 +1,6 @@
 <mxfile host="app.diagrams.net" modified="2026-11-28T21:10:00.000Z" agent="VeriFlow" version="24.7.17" type="device">
   <diagram id="veriflow-class-diagram" name="Class Diagram">
-    <mxGraphModel dx="1700" dy="1340" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1660" pageHeight="1380" math="0" shadow="0">
+    <mxGraphModel dx="1700" dy="1660" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1660" pageHeight="1680" math="0" shadow="0">
       <root>
         <mxCell id="0" />
         <mxCell id="1" parent="0" />
@@ -101,16 +101,16 @@
 
         <!-- Class: StaticAnalyzer -->
         <mxCell id="cls_sa" value="StaticAnalyzer" style="swimlane;fontStyle=1;align=center;verticalAlign=top;childLayout=stackLayout;horizontal=1;startSize=28;horizontalStack=0;resizeParent=1;resizeParentMax=0;resizeLast=0;collapsible=0;marginBottom=0;fillColor=#FFFFFF;strokeColor=#000000;fontSize=12;" vertex="1" parent="1">
-          <mxGeometry x="50" y="690" width="320" height="330" as="geometry" />
+          <mxGeometry x="50" y="690" width="320" height="344" as="geometry" />
         </mxCell>
-        <mxCell id="cls_sa_a" value="+ tree: ast.AST&#xa;+ functions: Dict[str, FunctionDef]&#xa;+ fn_cost: Dict[str, Cx]&#xa;+ fn_space: Dict[str, Cx]&#xa;+ fn_notes: Dict[str, List[str]]&#xa;+ set_like: Set[str]&#xa;- _stack: List[str]&#xa;- _elem: Dict[str, Cx]" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=top;spacingLeft=8;spacingRight=8;overflow=hidden;rotatable=0;points=[[0,0.5],[1,0.5]];portConstraint=eastwest;fontSize=11;" vertex="1" parent="cls_sa">
+        <mxCell id="cls_sa_a" value="+ tree: ast.AST&#xa;+ functions: Dict[str, FunctionDef]&#xa;+ fn_cost: Dict[str, Cx]&#xa;+ fn_space: Dict[str, Cx]&#xa;+ fn_notes: Dict[str, List[str]]&#xa;+ set_like: Set[str]&#xa;- _stack: List[str]&#xa;- _elem: List[Set[str]]" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=top;spacingLeft=8;spacingRight=8;overflow=hidden;rotatable=0;points=[[0,0.5],[1,0.5]];portConstraint=eastwest;fontSize=11;" vertex="1" parent="cls_sa">
           <mxGeometry y="28" width="320" height="138" as="geometry" />
         </mxCell>
         <mxCell id="cls_sa_l" value="" style="line;strokeWidth=1;fillColor=none;align=left;verticalAlign=middle;spacingTop=-1;spacingLeft=3;spacingRight=3;rotatable=0;labelPosition=right;points=[];portConstraint=eastwest;strokeColor=#000000;" vertex="1" parent="cls_sa">
           <mxGeometry y="166" width="320" height="8" as="geometry" />
         </mxCell>
-        <mxCell id="cls_sa_m" value="+ __init__(tree: ast.AST)&#xa;+ analyze(): dict&#xa;+ function_cost(name: str): Cx&#xa;+ stmts_cost(stmts, fn): Cx&#xa;+ expr_cost(node, fn): Cx&#xa;+ iter_count(iter_node, fn): Cx&#xa;+ recursion_info(fn): dict&#xa;+ is_memoized(fn): bool&#xa;- _is_amortized_inner_while(node, fn): bool" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=top;spacingLeft=8;spacingRight=8;overflow=hidden;rotatable=0;points=[[0,0.5],[1,0.5]];portConstraint=eastwest;fontSize=11;" vertex="1" parent="cls_sa">
-          <mxGeometry y="174" width="320" height="156" as="geometry" />
+        <mxCell id="cls_sa_m" value="+ __init__(tree: ast.AST)&#xa;+ analyze(): dict&#xa;+ function_cost(name: str): Cx&#xa;+ stmts_cost(stmts, fn): Cx&#xa;+ expr_cost(node, fn): Cx&#xa;+ call_cost(node, fn): Cx&#xa;+ iter_count(iter_node, fn): Cx&#xa;+ recursion_info(fn): dict&#xa;+ is_memoized(fn): bool&#xa;- _is_amortized_inner_while(node, fn): bool" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=top;spacingLeft=8;spacingRight=8;overflow=hidden;rotatable=0;points=[[0,0.5],[1,0.5]];portConstraint=eastwest;fontSize=11;" vertex="1" parent="cls_sa">
+          <mxGeometry y="174" width="320" height="170" as="geometry" />
         </mxCell>
 
         <!-- Class: _NeuralCostEvaluator -->
@@ -205,6 +205,64 @@
         </mxCell>
         <mxCell id="cls_nms_a" value="+ architecture: string&#xa;+ parameters: number&#xa;+ feature_dim: number&#xa;+ beam_width: number&#xa;+ candidates_scored: number&#xa;+ states_explored: number&#xa;+ branch_splits: number&#xa;+ held_out_r2: number&#xa;+ held_out_ranking_acc: number" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=top;spacingLeft=8;spacingRight=8;overflow=hidden;rotatable=0;points=[[0,0.5],[1,0.5]];portConstraint=eastwest;fontSize=11;" vertex="1" parent="cls_nms">
           <mxGeometry y="42" width="330" height="168" as="geometry" />
+        </mxCell>
+
+        <!-- ==================== ROW 5: FOUNDATION, RUNTIME, RULES & UI GRAPH ==================== -->
+
+        <!-- Module: engine_01_foundation -->
+        <mxCell id="cls_p1" value="«module»&#xa;engine_01_foundation" style="swimlane;fontStyle=1;align=center;verticalAlign=top;childLayout=stackLayout;horizontal=1;startSize=42;horizontalStack=0;resizeParent=1;resizeParentMax=0;resizeLast=0;collapsible=0;marginBottom=0;fillColor=#FFFFFF;strokeColor=#000000;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="50" y="1340" width="320" height="232" as="geometry" />
+        </mxCell>
+        <mxCell id="cls_p1_a" value="+ SANDBOX_RECURSION_LIMIT: int&#xa;+ SECONDARY_STRATEGIES: Dict[str, List[str]]&#xa;+ _Deadline: Type[BaseException]" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=top;spacingLeft=8;spacingRight=8;overflow=hidden;rotatable=0;points=[[0,0.5],[1,0.5]];portConstraint=eastwest;fontSize=11;" vertex="1" parent="cls_p1">
+          <mxGeometry y="42" width="320" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="cls_p1_l" value="" style="line;strokeWidth=1;fillColor=none;align=left;verticalAlign=middle;spacingTop=-1;spacingLeft=3;spacingRight=3;rotatable=0;labelPosition=right;points=[];portConstraint=eastwest;strokeColor=#000000;" vertex="1" parent="cls_p1">
+          <mxGeometry y="102" width="320" height="8" as="geometry" />
+        </mxCell>
+        <mxCell id="cls_p1_m" value="+ infer_param_types(fn, hints): List[str]&#xa;- _effective_fn_args(fn): List[ast.arg]&#xa;- _resolve_fn_callable(ns, fn_name): Callable&#xa;+ with_deadline(seconds, fn, *args)&#xa;+ differential_test(orig_src, opt_src, fn_name, ...)&#xa;+ bench_pair(fn_a, fn_b, arg_tup, ...)" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=top;spacingLeft=8;spacingRight=8;overflow=hidden;rotatable=0;points=[[0,0.5],[1,0.5]];portConstraint=eastwest;fontSize=11;" vertex="1" parent="cls_p1">
+          <mxGeometry y="110" width="320" height="122" as="geometry" />
+        </mxCell>
+
+        <!-- Module: engine_02_runtime -->
+        <mxCell id="cls_p2" value="«module»&#xa;engine_02_runtime" style="swimlane;fontStyle=1;align=center;verticalAlign=top;childLayout=stackLayout;horizontal=1;startSize=42;horizontalStack=0;resizeParent=1;resizeParentMax=0;resizeLast=0;collapsible=0;marginBottom=0;fillColor=#FFFFFF;strokeColor=#000000;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="450" y="1340" width="330" height="216" as="geometry" />
+        </mxCell>
+        <mxCell id="cls_p2_a" value="- _ALGO_TEMPLATES: list&#xa;- _SAFE_CALLS: frozenset" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=top;spacingLeft=8;spacingRight=8;overflow=hidden;rotatable=0;points=[[0,0.5],[1,0.5]];portConstraint=eastwest;fontSize=11;" vertex="1" parent="cls_p2">
+          <mxGeometry y="42" width="330" height="44" as="geometry" />
+        </mxCell>
+        <mxCell id="cls_p2_l" value="" style="line;strokeWidth=1;fillColor=none;align=left;verticalAlign=middle;spacingTop=-1;spacingLeft=3;spacingRight=3;rotatable=0;labelPosition=right;points=[];portConstraint=eastwest;strokeColor=#000000;" vertex="1" parent="cls_p2">
+          <mxGeometry y="86" width="330" height="8" as="geometry" />
+        </mxCell>
+        <mxCell id="cls_p2_m" value="+ run_program_stdin(source, stdin_text): ExecResult&#xa;+ compare_programs(orig_src, opt_src, ...): dict&#xa;+ t_sort_detection(tree): List[tuple]&#xa;+ t_pair_patterns(tree): List[tuple]&#xa;+ t_prime_sqrt(tree): List[tuple]&#xa;+ t_memoize(tree): List[tuple]" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=top;spacingLeft=8;spacingRight=8;overflow=hidden;rotatable=0;points=[[0,0.5],[1,0.5]];portConstraint=eastwest;fontSize=11;" vertex="1" parent="cls_p2">
+          <mxGeometry y="94" width="330" height="122" as="geometry" />
+        </mxCell>
+
+        <!-- Module: engine_03_rules -->
+        <mxCell id="cls_p3" value="«module»&#xa;engine_03_rules" style="swimlane;fontStyle=1;align=center;verticalAlign=top;childLayout=stackLayout;horizontal=1;startSize=42;horizontalStack=0;resizeParent=1;resizeParentMax=0;resizeLast=0;collapsible=0;marginBottom=0;fillColor=#FFFFFF;strokeColor=#000000;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="870" y="1340" width="300" height="232" as="geometry" />
+        </mxCell>
+        <mxCell id="cls_p3_a" value="+ RULES: List[dict]&#xa;+ PHASES: List[str]&#xa;+ PHASE_ORDER: Dict[str, List[str]]&#xa;- _FINDERS: Dict[str, Callable]" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=top;spacingLeft=8;spacingRight=8;overflow=hidden;rotatable=0;points=[[0,0.5],[1,0.5]];portConstraint=eastwest;fontSize=11;" vertex="1" parent="cls_p3">
+          <mxGeometry y="42" width="300" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="cls_p3_l" value="" style="line;strokeWidth=1;fillColor=none;align=left;verticalAlign=middle;spacingTop=-1;spacingLeft=3;spacingRight=3;rotatable=0;labelPosition=right;points=[];portConstraint=eastwest;strokeColor=#000000;" vertex="1" parent="cls_p3">
+          <mxGeometry y="118" width="300" height="8" as="geometry" />
+        </mxCell>
+        <mxCell id="cls_p3_m" value="+ gate_candidate(tree, fn_name, rule_id): tuple&#xa;- _only_stdio_impurity(scope): bool&#xa;+ ab_guard(cur_src, new_src, fn_name, ...): dict&#xa;+ t_closed_form(tree): List[tuple]&#xa;+ t_cleanup(tree): List[tuple]" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=top;spacingLeft=8;spacingRight=8;overflow=hidden;rotatable=0;points=[[0,0.5],[1,0.5]];portConstraint=eastwest;fontSize=11;" vertex="1" parent="cls_p3">
+          <mxGeometry y="126" width="300" height="106" as="geometry" />
+        </mxCell>
+
+        <!-- Component: TransformationGraph -->
+        <mxCell id="cls_tg" value="«component»&#xa;TransformationGraph" style="swimlane;fontStyle=1;align=center;verticalAlign=top;childLayout=stackLayout;horizontal=1;startSize=42;horizontalStack=0;resizeParent=1;resizeParentMax=0;resizeLast=0;collapsible=0;marginBottom=0;fillColor=#FFFFFF;strokeColor=#000000;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="1260" y="1340" width="330" height="200" as="geometry" />
+        </mxCell>
+        <mxCell id="cls_tg_a" value="- RULE_ALGO_LABEL: Record&lt;string, RuleMeta&gt;&#xa;- PHASE_THEME: Record&lt;string, PhaseStyle&gt;" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=top;spacingLeft=8;spacingRight=8;overflow=hidden;rotatable=0;points=[[0,0.5],[1,0.5]];portConstraint=eastwest;fontSize=11;" vertex="1" parent="cls_tg">
+          <mxGeometry y="42" width="330" height="44" as="geometry" />
+        </mxCell>
+        <mxCell id="cls_tg_l" value="" style="line;strokeWidth=1;fillColor=none;align=left;verticalAlign=middle;spacingTop=-1;spacingLeft=3;spacingRight=3;rotatable=0;labelPosition=right;points=[];portConstraint=eastwest;strokeColor=#000000;" vertex="1" parent="cls_tg">
+          <mxGeometry y="86" width="330" height="8" as="geometry" />
+        </mxCell>
+        <mxCell id="cls_tg_m" value="+ TransformationGraph(props): JSX.Element&#xa;- resolveChangeMeta(c: Change): RuleMeta&#xa;- buildLanes(changes, perFunction, target): list" style="text;strokeColor=none;fillColor=none;align=left;verticalAlign=top;spacingLeft=8;spacingRight=8;overflow=hidden;rotatable=0;points=[[0,0.5],[1,0.5]];portConstraint=eastwest;fontSize=11;" vertex="1" parent="cls_tg">
+          <mxGeometry y="94" width="330" height="106" as="geometry" />
         </mxCell>
 
         <!-- ==================== RELATIONSHIPS ==================== -->
@@ -340,9 +398,59 @@
           </mxGeometry>
         </mxCell>
 
+        <!-- engine_04_optimize «use» engine_01_foundation -->
+        <mxCell id="rel_p4_p1" value="«use»" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;dashed=1;endArrow=open;endFill=0;strokeColor=#000000;fontSize=10.5;" edge="1" parent="1" source="cls_p4" target="cls_p1">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="400" y="590" />
+              <mxPoint x="400" y="1456" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <!-- engine_04_optimize «use» engine_02_runtime -->
+        <mxCell id="rel_p4_p2" value="«use»" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;dashed=1;endArrow=open;endFill=0;strokeColor=#000000;fontSize=10.5;" edge="1" parent="1" source="cls_p4" target="cls_p2">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="430" y="610" />
+              <mxPoint x="430" y="1448" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <!-- engine_04_optimize «use» engine_03_rules -->
+        <mxCell id="rel_p4_p3" value="«use»" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;dashed=1;endArrow=open;endFill=0;strokeColor=#000000;fontSize=10.5;" edge="1" parent="1" source="cls_p4" target="cls_p3">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="825" y="590" />
+              <mxPoint x="825" y="1456" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <!-- TransformationGraph «reads» Change -->
+        <mxCell id="rel_tg_ch" value="«reads»" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;dashed=1;endArrow=open;endFill=0;strokeColor=#000000;fontSize=10.5;" edge="1" parent="1" source="cls_tg" target="cls_ch">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1220" y="1440" />
+              <mxPoint x="1220" y="520" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <!-- ResultsBoundary «renders» TransformationGraph -->
+        <mxCell id="rel_rb_tg" value="«renders»" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;dashed=1;endArrow=open;endFill=0;strokeColor=#000000;fontSize=10.5;" edge="1" parent="1" source="cls_rb" target="cls_tg">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1625" y="12" />
+              <mxPoint x="1625" y="1440" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
         <!-- Caption -->
         <mxCell id="cls_cap" value="Figure 3.2: VeriFlow Optimizer: Class Diagram" style="text;html=1;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontSize=14;fontColor=#000000;" vertex="1" parent="1">
-          <mxGeometry x="600" y="1315" width="460" height="30" as="geometry" />
+          <mxGeometry x="600" y="1610" width="460" height="30" as="geometry" />
         </mxCell>
       </root>
     </mxGraphModel>

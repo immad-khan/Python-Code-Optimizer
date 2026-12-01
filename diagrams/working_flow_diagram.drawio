@@ -43,12 +43,12 @@
         </mxCell>
 
         <!-- Step 3: Rule Discovery & Neural Scoring -->
-        <mxCell id="L_s3" value="Run 40 AST Finders (_FINDERS) &amp; Rank via&#xa;COST_MODEL.score_trees() (Beam Width K = 2)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+        <mxCell id="L_s3" value="gate_candidate() + Run 40 AST Finders &amp; Rank&#xa;via COST_MODEL.score_trees() (Beam K = 2)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
           <mxGeometry x="170" y="383" width="280" height="48" as="geometry" />
         </mxCell>
 
         <!-- Step 4: Differential Verification -->
-        <mxCell id="L_s4" value="Differential Test (Args + Synthesized Stdin)&#xa;(strict_equal, IEEE-754 Float &amp; Exception Parity)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+        <mxCell id="L_s4" value="with_deadline (ITIMER_REAL) Differential Test&#xa;(Args + Synthesized Stdin + IEEE-754 Float)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
           <mxGeometry x="170" y="461" width="280" height="48" as="geometry" />
         </mxCell>
 
@@ -63,7 +63,7 @@
         </mxCell>
 
         <!-- Step 5: Paired A/B Guard -->
-        <mxCell id="L_s5" value="Paired Interleaved A/B Guard (ab_guard)&#xa;&amp; Per-Function Adversarial Benchmark" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+        <mxCell id="L_s5" value="Paired A/B Guard (ab_guard / _ab_guard_stdin)&#xa;&amp; Non-Mutating Fast-Path bench_pair" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
           <mxGeometry x="170" y="645" width="280" height="48" as="geometry" />
         </mxCell>
 
@@ -78,7 +78,7 @@
         </mxCell>
 
         <!-- Step 6: Render Results & Transformation Graph -->
-        <mxCell id="L_s6" value="Emit Verified Optimized Code + Render&#xa;TransformationGraph &amp; Speedup Bars" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+        <mxCell id="L_s6" value="Emit Verified Optimized Code + Render&#xa;TransformationGraph (resolveChangeMeta)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=30;fillColor=#FFFFFF;strokeColor=#000000;fontSize=11.5;" vertex="1" parent="1">
           <mxGeometry x="170" y="830" width="280" height="48" as="geometry" />
         </mxCell>
 

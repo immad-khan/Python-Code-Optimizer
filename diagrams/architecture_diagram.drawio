@@ -35,7 +35,7 @@
         <mxCell id="p_editor" value="Python Code Editor&lt;br&gt;&amp;amp; Hints Input" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11.5;" vertex="1" parent="1">
           <mxGeometry x="245" y="135" width="195" height="60" as="geometry" />
         </mxCell>
-        <mxCell id="p_graph" value="AST Transformation&lt;br&gt;&amp;amp; Speedup Graphs" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+        <mxCell id="p_graph" value="AST Transformation&lt;br&gt;&amp;amp; Speedup Graphs&lt;br&gt;(TransformationGraph.tsx)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11.5;" vertex="1" parent="1">
           <mxGeometry x="463" y="135" width="195" height="60" as="geometry" />
         </mxCell>
         <mxCell id="p_growth" value="Empirical Growth&lt;br&gt;Curve Chart (OLS)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11.5;" vertex="1" parent="1">
@@ -74,16 +74,16 @@
           <mxGeometry x="236" y="426" width="360" height="24" as="geometry" />
         </mxCell>
 
-        <mxCell id="b_static" value="Static Complexity &amp;amp;&lt;br&gt;Adversarial Input Synthesis&lt;br&gt;(engine_01_foundation)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11;" vertex="1" parent="1">
+        <mxCell id="b_static" value="Static Complexity, Solution&lt;br&gt;Binding &amp;amp; Exp-Bound Shapes&lt;br&gt;(engine_01_foundation)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11;" vertex="1" parent="1">
           <mxGeometry x="245" y="465" width="195" height="70" as="geometry" />
         </mxCell>
-        <mxCell id="b_rules" value="40 Deterministic AST&lt;br&gt;Rewrite Passes (5 Phases)&lt;br&gt;(engine_02 / engine_03)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11;" vertex="1" parent="1">
+        <mxCell id="b_rules" value="40 Deterministic AST Passes&lt;br&gt;(3-SUM, Pairs, DP, Sieve, C-Idioms)&lt;br&gt;(engine_02 / engine_03)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11;" vertex="1" parent="1">
           <mxGeometry x="463" y="465" width="195" height="70" as="geometry" />
         </mxCell>
         <mxCell id="b_neural" value="Neural Cost Model &amp;amp;&lt;br&gt;Beam Search (Width = 2)&lt;br&gt;(engine_04_optimize)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11;" vertex="1" parent="1">
           <mxGeometry x="681" y="465" width="195" height="70" as="geometry" />
         </mxCell>
-        <mxCell id="b_verif" value="Differential Equivalence &amp;amp;&lt;br&gt;Interleaved A/B Referee&lt;br&gt;(engine_02 / engine_05)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11;" vertex="1" parent="1">
+        <mxCell id="b_verif" value="Differential Test (Args + Stdin,&lt;br&gt;IEEE-754 Float) &amp;amp; A/B Referee&lt;br&gt;(engine_01 / 02 / 05)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#000000;fontColor=#000000;fontSize=11;" vertex="1" parent="1">
           <mxGeometry x="899" y="465" width="195" height="70" as="geometry" />
         </mxCell>
 
