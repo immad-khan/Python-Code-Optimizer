@@ -53,6 +53,21 @@ function resolveChangeMeta(c: Change | undefined): { algo: string; phase: string
     if (title.includes("Pairwise distance")) return { algo: "Sorted Adjacent Scan", phase: "Algorithmic" };
     if (title.includes("Duplicate detection")) return { algo: "Hash-Set Duplicate Check", phase: "Algorithmic" };
   }
+  if (rule === "idioms") {
+    if (title.includes("zip(*")) return { algo: "C zip(*m) Matrix Transpose", phase: "Algorithmic" };
+    if (title.includes("accumulate")) return { algo: "C itertools.accumulate Scan", phase: "Algorithmic" };
+    if (title.includes("math.prod")) return { algo: "C math.prod() Reduction", phase: "Algorithmic" };
+  }
+  if (rule === "closed_form") {
+    if (title.includes("digit sum")) return { algo: "C ASCII Bytes Digit Sum", phase: "Algorithmic" };
+    if (title.includes("pow(")) return { algo: "C Modular pow() O(log n)", phase: "Algorithmic" };
+    if (title.includes("bit_count")) return { algo: "C int.bit_count() Popcount", phase: "Algorithmic" };
+  }
+  if (rule === "linear_scan") {
+    if (title.includes("Dual linear")) return { algo: "Dual C min()/max() Scan", phase: "Algorithmic" };
+    if (title.includes("key=len")) return { algo: "Single-Pass C key=len Scan", phase: "Algorithmic" };
+    if (title.includes(".find(")) return { algo: "C fastsearch Substring Scan", phase: "Algorithmic" };
+  }
   if (rule === "cleanup" && title.includes("Count list comprehension")) {
     return { algo: "C Generator Count sum(1 for ...)", phase: "Cleanup" };
   }

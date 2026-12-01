@@ -114,6 +114,63 @@ def _parent_stmt_list(stmt):
     return None, -1
 
 
+def _iter_owned_stmt_lists(scope):
+    """Yield `(owner_node, stmts)` for every statement list inside `scope` owned by `scope`
+    (visits nested `if/else`, `for`, `while`, `try`, `with` blocks without crossing into inner defs/classes)."""
+    fn = scope if isinstance(scope, ast.FunctionDef) else None
+    seen = set()
+    stack = [scope]
+    while stack:
+        cur = stack.pop()
+        for _, stmts in iter_stmt_lists(cur):
+            if id(stmts) in seen:
+                continue
+            seen.add(id(stmts))
+            if stmts and _enclosing_function(stmts[0]) is not fn:
+                continue
+            yield cur, stmts
+            for st in reversed(stmts):
+                if not isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    stack.append(st)
+
+
+def _loads_outside(nodes, exclude_ids):
+    out = set()
+    for root in nodes:
+        for n in ast.walk(root):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and id(n) not in exclude_ids:
+                out.add(n.id)
+    return out
+
+
+def _live_after_in_scope(scope, stmts, end_idx, start_idx=None):
+    """Return all variable names potentially read (`ast.Load`) after `stmts[start_idx:end_idx]` within `scope`,
+    accounting for statements after enclosing `if`/`try` blocks and subsequent iterations of enclosing loops,
+    while excluding loads inside the rewritten region itself."""
+    if end_idx > 0 and isinstance(stmts[end_idx - 1], (ast.Return, ast.Raise)):
+        return set()
+    if start_idx is None:
+        start_idx = max(0, end_idx - 2)
+    region = stmts[start_idx:end_idx]
+    region_ids = {id(x) for r in region for x in ast.walk(r)}
+    live = _loads_outside(stmts[end_idx:], region_ids)
+    parent_map = {}
+    for _, lst in _iter_owned_stmt_lists(scope):
+        for idx, st in enumerate(lst):
+            for _, child_lst in iter_stmt_lists(st):
+                parent_map[id(child_lst)] = (st, lst, idx)
+    cur_id = id(stmts)
+    while cur_id in parent_map:
+        anc, p_lst, p_idx = parent_map[cur_id]
+        live |= _loads_outside(p_lst[p_idx + 1:], region_ids)
+        if isinstance(anc, (ast.For, ast.While)):
+            live |= _loads_outside([anc], region_ids)
+        elif isinstance(anc, ast.Try):
+            live |= _loads_outside(list(anc.handlers) + list(anc.orelse) + list(anc.finalbody), region_ids)
+        cur_id = id(p_lst)
+    return live
+
+
 def _outermost_invariant_loop(node, name):
     """Walk up loops while `name` is not written in the loop; return outermost such loop."""
     loops = enclosing_loops(node)
@@ -935,12 +992,15 @@ def t_prime_sqrt(tree):
     changes = []
     sieve_inner_loops = set()
 
-    # 1. Nested prime enumeration / prime counting over `range(2, hi)` -> bytearray Sieve of Eratosthenes O(n log log n)
+    # 1. Nested prime enumeration / prime counting over `range(2, hi)` (or `range(hi)` + `if num <= 1: continue`)
+    #    -> bytearray Sieve of Eratosthenes O(n log log n)
     for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
         fn = scope if isinstance(scope, ast.FunctionDef) else None
-        for _, stmts in iter_stmt_lists(scope):
+        for _, stmts in _iter_owned_stmt_lists(scope):
             for k in range(len(stmts) - 1):
                 init, outer = stmts[k], stmts[k + 1]
+                if in_generated_fallback(init):
+                    continue
                 if not (isinstance(init, ast.Assign) and len(init.targets) == 1 and isinstance(init.targets[0], ast.Name)):
                     continue
                 acc_name = init.targets[0].id
@@ -953,14 +1013,32 @@ def t_prime_sqrt(tree):
                 if not (isinstance(outer, ast.For) and isinstance(outer.target, ast.Name) and not outer.orelse):
                     continue
                 num_name = outer.target.id
-                aux_vars, inner_lp = _match_inner_prime_loop(outer.body, num_name, acc_name, mode)
+                eff_outer_body = outer.body
+                starts_from_zero_or_one = False
+                if (len(eff_outer_body) >= 2 and isinstance(eff_outer_body[0], ast.If)
+                        and not eff_outer_body[0].orelse and len(eff_outer_body[0].body) == 1
+                        and isinstance(eff_outer_body[0].body[0], ast.Continue)):
+                    gt = eff_outer_body[0].test
+                    if (isinstance(gt, ast.Compare) and len(gt.ops) == 1 and len(gt.comparators) == 1
+                            and is_name(gt.left, num_name) and is_const_int(gt.comparators[0])):
+                        cv = gt.comparators[0].value
+                        if (isinstance(gt.ops[0], ast.LtE) and cv == 1) or (isinstance(gt.ops[0], ast.Lt) and cv == 2):
+                            starts_from_zero_or_one = True
+                            eff_outer_body = eff_outer_body[1:]
+                aux_vars, inner_lp = _match_inner_prime_loop(eff_outer_body, num_name, acc_name, mode)
                 if inner_lp is None:
                     continue
                 oit = outer.iter
-                if (isinstance(oit, ast.Call) and is_name(oit.func, "range") and len(oit.args) == 2 and not oit.keywords
-                        and is_const_int(oit.args[0]) and oit.args[0].value == 2 and _pure(oit.args[1])
-                        and acc_name not in node_names(oit.args[1])):
-                    after_names = set().union(*(node_names(st) for st in stmts[k + 2:])) if k + 2 < len(stmts) else set()
+                sieve_hi = None
+                if isinstance(oit, ast.Call) and is_name(oit.func, "range") and not oit.keywords:
+                    if len(oit.args) == 2 and is_const_int(oit.args[0]) and oit.args[0].value == 2:
+                        sieve_hi = oit.args[1]
+                    elif starts_from_zero_or_one and len(oit.args) == 1:
+                        sieve_hi = oit.args[0]
+                    elif starts_from_zero_or_one and len(oit.args) == 2 and is_const_int(oit.args[0]) and oit.args[0].value in (0, 1, 2):
+                        sieve_hi = oit.args[1]
+                if sieve_hi is not None and _pure(sieve_hi) and acc_name not in node_names(sieve_hi):
+                    after_names = _live_after_in_scope(scope, stmts, k + 2)
                     if ({num_name} | aux_vars) & after_names:
                         continue
                     used = _all_names(tree)
@@ -969,7 +1047,7 @@ def t_prime_sqrt(tree):
                     p_v = _fresh("_p", used); used.add(p_v)
                     i_v = _fresh("_i", used); used.add(i_v)
                     b_v = _fresh("_v", used); used.add(b_v)
-                    hi_src = ast.unparse(oit.args[1])
+                    hi_src = ast.unparse(sieve_hi)
                     final_expr = f"[{i_v} for {i_v}, {b_v} in enumerate({sv_v}) if {b_v}]" if mode == "list" else f"sum({sv_v})"
                     sieve_code = (
                         f"{lim_v} = ({hi_src}) if range(2, {hi_src}) else 2\n"
@@ -997,79 +1075,84 @@ def t_prime_sqrt(tree):
                         f"Checking divisors up to `math.isqrt({num_name})` replaces O(num) inner scans with O(√num).",
                         fn.name if fn else "<module>", before, ast.unparse(new_iter))))
 
-    # 2. General trial-division loop `for d in range(2, X):` -> check only up to √X
+    # 2. General trial-division loop `for d in range(2, X):` (including `for ... else:`) -> check only up to √X
     for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
         fn = scope if isinstance(scope, ast.FunctionDef) else None
-        for sub_node in ast.walk(scope):
-            for _, stmts in list(iter_stmt_lists(sub_node)):
-                if stmts and (_enclosing_function(stmts[0]) is not fn):
+        for _, stmts in list(_iter_owned_stmt_lists(scope)):
+            for idx_s, lp in enumerate(list(stmts)):
+                if not isinstance(lp, ast.For) or id(lp) in sieve_inner_loops or in_generated_fallback(lp):
                     continue
-                for idx_s, lp in enumerate(list(stmts)):
-                    if not isinstance(lp, ast.For) or lp.orelse or id(lp) in sieve_inner_loops or in_generated_fallback(lp):
-                        continue
-                    it = lp.iter
-                    if not (isinstance(it, ast.Call) and is_name(it.func, "range") and len(it.args) == 2 and not it.keywords
-                            and is_const_int(it.args[0]) and it.args[0].value == 2):
-                        continue
-                    var = lp.target.id if isinstance(lp.target, ast.Name) else None
-                    if var is None:
-                        continue
-                    after_names = set().union(*(node_names(st) for st in stmts[idx_s + 1:])) if idx_s + 1 < len(stmts) else set()
-                    if var in after_names or len(lp.body) != 1:
-                        continue
-                    iff = lp.body[0]
-                    if not (isinstance(iff, ast.If) and not iff.orelse and isinstance(iff.test, ast.Compare)
-                            and len(iff.test.ops) == 1 and isinstance(iff.test.ops[0], ast.Eq)
-                            and is_const_int(iff.test.comparators[0]) and iff.test.comparators[0].value == 0
-                            and isinstance(iff.test.left, ast.BinOp) and isinstance(iff.test.left.op, ast.Mod)
-                            and is_name(iff.test.left.right, var)):
-                        continue
-                    num_expr = iff.test.left.left
-                    if not _pure(num_expr) or var in node_names(num_expr):
-                        continue
-                    num_s = ast.unparse(num_expr)
-                    hi_s = ast.unparse(it.args[1])
-                    if hi_s not in (num_s, f"{num_s} - 1", f"({num_s}) - 1", f"{num_s} // 2 + 1", f"({num_s}) // 2 + 1"):
-                        continue
-                    # Accept either `return BoolConst` OR monotone flag set `flag = Const; [break]` initialized earlier in `stmts`
-                    is_ret_bool = (
-                        len(iff.body) == 1 and isinstance(iff.body[0], ast.Return)
-                        and isinstance(iff.body[0].value, ast.Constant) and isinstance(iff.body[0].value.value, bool)
-                    )
-                    is_flag_set = False
-                    need_break = False
-                    if (not is_ret_bool and idx_s >= 1 and len(iff.body) in (1, 2)
-                            and isinstance(iff.body[0], ast.Assign) and len(iff.body[0].targets) == 1
-                            and isinstance(iff.body[0].targets[0], ast.Name)
-                            and isinstance(iff.body[0].value, ast.Constant)
-                            and isinstance(iff.body[0].value.value, (bool, int))
-                            and (len(iff.body) == 1 or isinstance(iff.body[1], ast.Break))):
-                        flag_nm = iff.body[0].targets[0].id
-                        for prev in stmts[:idx_s]:
-                            if (isinstance(prev, ast.Assign) and len(prev.targets) == 1 and is_name(prev.targets[0], flag_nm)
-                                    and isinstance(prev.value, ast.Constant) and isinstance(prev.value.value, (bool, int))):
-                                is_flag_set = True
-                                need_break = (len(iff.body) == 1)
-                                break
-                    if not (is_ret_bool or is_flag_set):
-                        continue
-                    new_iter_src = f"range(2, math.isqrt({num_s}) + 1 if type({num_s}) is int and ({num_s}) >= 4 else ({hi_s}))"
-                    if need_break:
-                        new_lp = copy.deepcopy(lp)
-                        new_lp.iter = ast.parse(new_iter_src, mode="eval").body
-                        new_lp.body[0].body.append(ast.Break())
-                        ast.fix_missing_locations(new_lp)
-                        changes.append(("replace_stmt_import", fn.name if fn else None, (stmts, idx_s, [new_lp], ("math", None)), Change(
-                            "Trial division only up to √n with early break",
-                            f"If `{num_s}` has any composite factor, its smallest divisor is ≤ `isqrt({num_s})`, reducing O(n) checks to O(√n).",
-                            fn.name if fn else "<module>", ast.unparse(lp), ast.unparse(new_lp))))
-                    else:
-                        before = ast.unparse(lp.iter)
-                        new_iter = ast.parse(new_iter_src, mode="eval").body
-                        changes.append(("replace_iter", fn.name if fn else None, (lp, new_iter, ("math", None)), Change(
-                            "Trial division only up to √n",
-                            f"If `{num_s}` has a divisor larger than √({num_s}), it also has one ≤ `isqrt({num_s})`, so checking up to √n suffices: O(n) → O(√n).",
-                            fn.name if fn else "<module>", before, ast.unparse(new_iter))))
+                it = lp.iter
+                if not (isinstance(it, ast.Call) and is_name(it.func, "range") and len(it.args) == 2 and not it.keywords
+                        and is_const_int(it.args[0]) and it.args[0].value == 2):
+                    continue
+                var = lp.target.id if isinstance(lp.target, ast.Name) else None
+                if var is None:
+                    continue
+                after_names = _live_after_in_scope(scope, stmts, idx_s + 1, start_idx=idx_s)
+                orelse_names = node_names(ast.Module(body=lp.orelse, type_ignores=[])) if lp.orelse else set()
+                if var in after_names or var in orelse_names or len(lp.body) != 1:
+                    continue
+                iff = lp.body[0]
+                if not (isinstance(iff, ast.If) and not iff.orelse and isinstance(iff.test, ast.Compare)
+                        and len(iff.test.ops) == 1 and isinstance(iff.test.ops[0], ast.Eq)
+                        and is_const_int(iff.test.comparators[0]) and iff.test.comparators[0].value == 0
+                        and isinstance(iff.test.left, ast.BinOp) and isinstance(iff.test.left.op, ast.Mod)
+                        and is_name(iff.test.left.right, var)):
+                    continue
+                num_expr = iff.test.left.left
+                if not _pure(num_expr) or var in node_names(num_expr):
+                    continue
+                num_s = ast.unparse(num_expr)
+                hi_s = ast.unparse(it.args[1])
+                if hi_s not in (num_s, f"{num_s} - 1", f"({num_s}) - 1", f"{num_s} // 2 + 1", f"({num_s}) // 2 + 1"):
+                    continue
+                # Accept `return ...` (when `var` not used in return expr), `for...else` with `break`, or monotone flag set
+                is_ret_div_indep = (
+                    not lp.orelse and len(iff.body) >= 1 and isinstance(iff.body[-1], ast.Return)
+                    and var not in node_names(ast.Module(body=iff.body, type_ignores=[]))
+                    and all(isinstance(bs, ast.Return) for bs in iff.body)
+                )
+                is_for_else_break = (
+                    bool(lp.orelse) and len(iff.body) >= 1
+                    and isinstance(iff.body[-1], (ast.Break, ast.Return))
+                    and var not in node_names(ast.Module(body=iff.body, type_ignores=[]))
+                )
+                is_flag_set = False
+                need_break = False
+                if (not is_ret_div_indep and not is_for_else_break and not lp.orelse and idx_s >= 1
+                        and len(iff.body) in (1, 2)
+                        and isinstance(iff.body[0], ast.Assign) and len(iff.body[0].targets) == 1
+                        and isinstance(iff.body[0].targets[0], ast.Name)
+                        and isinstance(iff.body[0].value, ast.Constant)
+                        and isinstance(iff.body[0].value.value, (bool, int))
+                        and (len(iff.body) == 1 or isinstance(iff.body[1], ast.Break))):
+                    flag_nm = iff.body[0].targets[0].id
+                    for prev in stmts[:idx_s]:
+                        if (isinstance(prev, ast.Assign) and len(prev.targets) == 1 and is_name(prev.targets[0], flag_nm)
+                                and isinstance(prev.value, ast.Constant) and isinstance(prev.value.value, (bool, int))):
+                            is_flag_set = True
+                            need_break = (len(iff.body) == 1)
+                            break
+                if not (is_ret_div_indep or is_for_else_break or is_flag_set):
+                    continue
+                new_iter_src = f"range(2, math.isqrt({num_s}) + 1 if type({num_s}) is int and ({num_s}) >= 4 else ({hi_s}))"
+                if need_break:
+                    new_lp = copy.deepcopy(lp)
+                    new_lp.iter = ast.parse(new_iter_src, mode="eval").body
+                    new_lp.body[0].body.append(ast.Break())
+                    ast.fix_missing_locations(new_lp)
+                    changes.append(("replace_stmt_import", fn.name if fn else None, (stmts, idx_s, [new_lp], ("math", None)), Change(
+                        "Trial division only up to √n with early break",
+                        f"If `{num_s}` has any composite factor, its smallest divisor is ≤ `isqrt({num_s})`, reducing O(n) checks to O(√n).",
+                        fn.name if fn else "<module>", ast.unparse(lp), ast.unparse(new_lp))))
+                else:
+                    before = ast.unparse(lp.iter)
+                    new_iter = ast.parse(new_iter_src, mode="eval").body
+                    changes.append(("replace_iter", fn.name if fn else None, (lp, new_iter, ("math", None)), Change(
+                        "Trial division only up to √n",
+                        f"If `{num_s}` has a divisor larger than √({num_s}), it also has one ≤ `isqrt({num_s})`, so checking up to √n suffices: O(n) → O(√n).",
+                        fn.name if fn else "<module>", before, ast.unparse(new_iter))))
     return changes
 
 
@@ -1579,17 +1662,47 @@ def _matches_freq_dict_body(body, d_name, w_name):
     return False
 
 
-# ---- T6: list.count inside loop / manual frequency dict → Counter --------------
+# ---- T6: list.count inside loop / manual frequency dict / nested freq scan → Counter ----
+def _match_seq_iter_elem(lp, alias):
+    """If `lp` iterates over sequence `A` either as `for x in A:` or `for i in range(N):` (N = len(A)),
+    return `(A_name, idx_var_or_None, elem_var_or_None)` or None."""
+    if not (isinstance(lp, ast.For) and isinstance(lp.target, ast.Name) and not lp.orelse):
+        return None
+    tv = lp.target.id
+    if isinstance(lp.iter, ast.Name):
+        return lp.iter.id, None, tv
+    if isinstance(lp.iter, ast.Call) and is_name(lp.iter.func, "range") and len(lp.iter.args) == 1 and not lp.iter.keywords:
+        a0 = lp.iter.args[0]
+        if isinstance(a0, ast.Call) and is_name(a0.func, "len") and len(a0.args) == 1 and isinstance(a0.args[0], ast.Name):
+            return a0.args[0].id, tv, None
+        if isinstance(a0, ast.Name) and a0.id in alias:
+            return alias[a0.id], tv, None
+    return None
+
+
+def _is_seq_elem_expr(expr, A, idx_v, elem_v):
+    if elem_v is not None and is_name(expr, elem_v):
+        return True
+    if idx_v is not None and isinstance(expr, ast.Subscript) and is_name(expr.value, A) and is_name(expr.slice, idx_v):
+        return True
+    return False
+
+
 def t_count_counter(tree):
     changes = []
     done = set()
     for call in [n for n in ast.walk(tree) if isinstance(n, ast.Call)]:
         if call_name(call) != ".count" or not isinstance(call.func.value, ast.Name) or len(call.args) != 1:
             continue
+        par = getattr(call, "_parent", None)
+        if isinstance(par, ast.IfExp) and par.orelse is call:
+            continue
         if in_generated_fallback(call):
             continue
         name = call.func.value.id
         loop = _outermost_invariant_loop(call, name)
+        if loop is None:
+            loop = _enclosing_comp_stmt(call, name)
         if loop is None:
             continue
         # be sure it's a list-ish count (not str.count with substring): arg should be a Name/Subscript
@@ -1607,36 +1720,226 @@ def t_count_counter(tree):
         cname = _fresh(f"{name}_counts", used)
         changes.append(("counter", fn.name if fn else None, (name, loop, lst, idx, cname), Change(
             f"`{name}.count(x)` inside a loop → precomputed Counter",
-            f"Each `{name}.count(...)` call scans the whole list (O(n)), so calling it inside a loop is O(n²). A `collections.Counter` built once gives O(1) frequency lookups.",
+            f"Each `{name}.count(...)` call scans the whole list (O(n)), so calling it inside a loop or comprehension is O(n²). A `collections.Counter` built once gives O(1) frequency lookups.",
             fn.name if fn else "<module>", ast.unparse(call), f"{cname}[{ast.unparse(call.args[0])}]")))
 
     # Manual frequency dictionary accumulation -> C-accelerated `dict(collections.Counter(iter(...)))`
     for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
         fn = scope if isinstance(scope, ast.FunctionDef) else None
-        for _, stmts in iter_stmt_lists(scope):
+        alias = len_aliases(scope)
+        for _, stmts in _iter_owned_stmt_lists(scope):
             for k in range(len(stmts) - 1):
                 init, lp = stmts[k], stmts[k + 1]
-                if not (isinstance(init, ast.Assign) and len(init.targets) == 1 and isinstance(init.targets[0], ast.Name)
-                        and isinstance(init.value, ast.Dict) and len(init.value.keys) == 0):
+                if in_generated_fallback(init):
+                    continue
+                is_plain_dict = (
+                    isinstance(init, ast.Assign) and len(init.targets) == 1 and isinstance(init.targets[0], ast.Name)
+                    and isinstance(init.value, ast.Dict) and len(init.value.keys) == 0
+                )
+                is_dd_int = (
+                    isinstance(init, ast.Assign) and len(init.targets) == 1 and isinstance(init.targets[0], ast.Name)
+                    and isinstance(init.value, ast.Call) and call_name(init.value) in ("defaultdict", ".defaultdict")
+                    and len(init.value.args) == 1 and not init.value.keywords and is_name(init.value.args[0], "int")
+                )
+                if not (is_plain_dict or is_dd_int):
                     continue
                 if not (isinstance(lp, ast.For) and isinstance(lp.target, ast.Name) and not lp.orelse):
                     continue
                 d_name, w_name = init.targets[0].id, lp.target.id
                 if d_name == w_name or d_name in node_names(lp.iter) or not _pure(lp.iter):
                     continue
-                after_names = set().union(*(node_names(st) for st in stmts[k + 2:])) if k + 2 < len(stmts) else set()
+                after_names = _live_after_in_scope(scope, stmts, k + 2)
                 if w_name in after_names:
                     continue
-                if not _matches_freq_dict_body(lp.body, d_name, w_name):
+                matched_dd = is_dd_int and len(lp.body) == 1 and _is_dict_inc_one(lp.body[0], d_name, w_name)
+                if not (matched_dd or (is_plain_dict and _matches_freq_dict_body(lp.body, d_name, w_name))):
                     continue
                 it_src = ast.unparse(lp.iter)
-                new_code = f"{d_name} = dict(collections.Counter(iter({it_src})))"
+                if is_dd_int:
+                    new_code = f"{d_name} = collections.defaultdict(int, collections.Counter(iter({it_src})))"
+                else:
+                    new_code = f"{d_name} = {{}}\ncollections._count_elements({d_name}, {it_src})"
                 new_stmts = ast.parse(new_code).body
                 changes.append(("replace_region", fn.name if fn else None, (stmts, k, 2, new_stmts, ["collections"]), Change(
-                    "Frequency-counting loop → `collections.Counter`",
+                    "Frequency-counting loop → `collections._count_elements`",
                     f"Counting element frequencies in Python bytecode performs 2–3 dict hash lookups per element; "
-                    f"`collections.Counter(iter({it_src}))` runs the entire tally inside CPython's C `_count_elements` kernel.",
+                    f"CPython's C `collections._count_elements` kernel populates `{d_name}` in-place in a single pass.",
                     fn.name if fn else "<module>", _stmts_src([init, lp]), new_code)))
+
+            # Nested equality-count scan (e.g. b9 first unique: `cnt = 0; for j: if a[i] == a[j]: cnt += 1; if cnt == 1: return a[i]`)
+            for k, outer in enumerate(stmts):
+                if in_generated_fallback(outer):
+                    continue
+                om = _match_seq_iter_elem(outer, alias)
+                if om is None:
+                    continue
+                A, i_var, x_var = om
+                # Also catch prefix-slice first-repeat: `for i in range(len(s)): if s[i] in s[:i]: return s[i]`
+                if (i_var is not None and len(outer.body) == 1 and isinstance(outer.body[0], ast.If)
+                        and not outer.body[0].orelse and len(outer.body[0].body) == 1
+                        and isinstance(outer.body[0].body[0], ast.Return)):
+                    iff_p = outer.body[0]
+                    ret_p = iff_p.body[0].value
+                    tp = iff_p.test
+                    if (isinstance(tp, ast.Compare) and len(tp.ops) == 1 and isinstance(tp.ops[0], ast.In)
+                            and _is_seq_elem_expr(tp.left, A, i_var, None)
+                            and isinstance(tp.comparators[0], ast.Subscript) and is_name(tp.comparators[0].value, A)
+                            and isinstance(tp.comparators[0].slice, ast.Slice)
+                            and (tp.comparators[0].slice.lower is None or (is_const_int(tp.comparators[0].slice.lower) and tp.comparators[0].slice.lower.value == 0))
+                            and is_name(tp.comparators[0].slice.upper, i_var) and tp.comparators[0].slice.step is None
+                            and ret_p is not None and (_is_seq_elem_expr(ret_p, A, i_var, None) or is_name(ret_p, i_var))):
+                        after_names = _live_after_in_scope(scope, stmts, k + 1, start_idx=k)
+                        if i_var not in after_names:
+                            used = _all_names(tree)
+                            sn = _fresh("_seen", used); used.add(sn)
+                            iv = _fresh("_idx", used); used.add(iv)
+                            vv = _fresh("_val", used); used.add(vv)
+                            guard_s = f"isinstance({A}, (list, tuple, str)) and " + HASHSAFE.format(var=A)
+                            if is_name(ret_p, i_var):
+                                fast_s = f"{sn} = set()\nfor {iv}, {vv} in enumerate({A}):\n    if {vv} in {sn}:\n        return {iv}\n    {sn}.add({vv})"
+                            else:
+                                fast_s = f"{sn} = set()\nfor {vv} in {A}:\n    if {vv} in {sn}:\n        return {vv}\n    {sn}.add({vv})"
+                            wrapped = [ast.fix_missing_locations(ast.If(
+                                test=ast.parse(guard_s, mode="eval").body,
+                                body=ast.parse(fast_s).body,
+                                orelse=[copy.deepcopy(outer)],
+                            ))]
+                            changes.append(("replace_stmt", fn.name if fn else None, (stmts, k, wrapped), Change(
+                                "Prefix-slice repeat check → `set` membership (`O(n²)` → `O(n)`)",
+                                f"`{A}[{i_var}] in {A}[:{i_var}]` slices and scans the prefix on every step (O(n²)). Tracking seen elements in a hash set finds the first repeat in O(n).",
+                                fn.name if fn else "<module>", ast.unparse(outer), _stmts_src(wrapped))))
+                            continue
+
+                # Match `cnt = 0; for j in ...: if a[i] == a[j]: cnt += 1; if <cond on cnt>: <action>`
+                # (with optional `x = a[i]` before `cnt = 0`)
+                ob = outer.body
+                elem_alias = x_var
+                off = 0
+                if (i_var is not None and len(ob) == 4 and isinstance(ob[0], ast.Assign)
+                        and len(ob[0].targets) == 1 and isinstance(ob[0].targets[0], ast.Name)
+                        and _is_seq_elem_expr(ob[0].value, A, i_var, None)):
+                    elem_alias = ob[0].targets[0].id
+                    off = 1
+                if len(ob) - off != 3:
+                    continue
+                cnt_init, inner_lp, post_if = ob[off], ob[off + 1], ob[off + 2]
+                im = _match_seq_iter_elem(inner_lp, alias)
+                if im is None or im[0] != A:
+                    continue
+                _, j_var, y_var = im
+                if not (isinstance(cnt_init, ast.Assign) and len(cnt_init.targets) == 1 and isinstance(cnt_init.targets[0], ast.Name)):
+                    continue
+                cnt_var = cnt_init.targets[0].id
+                is_bool_unique = isinstance(cnt_init.value, ast.Constant) and cnt_init.value.value is True
+                is_int_zero = _is_exact_int_const(cnt_init.value, 0)
+                if not (is_int_zero or is_bool_unique):
+                    continue
+                if len(inner_lp.body) != 1 or not isinstance(inner_lp.body[0], ast.If) or inner_lp.body[0].orelse:
+                    continue
+                in_if = inner_lp.body[0]
+                matched_inner_eq = False
+                if is_int_zero:
+                    # `if a[i] == a[j]: cnt += 1`
+                    t_in = in_if.test
+                    if (isinstance(t_in, ast.Compare) and len(t_in.ops) == 1 and isinstance(t_in.ops[0], ast.Eq)
+                            and len(in_if.body) == 1):
+                        L_in, R_in = t_in.left, t_in.comparators[0]
+                        pair_ok = (
+                            (_is_seq_elem_expr(L_in, A, i_var, elem_alias) and _is_seq_elem_expr(R_in, A, j_var, y_var))
+                            or (_is_seq_elem_expr(R_in, A, i_var, elem_alias) and _is_seq_elem_expr(L_in, A, j_var, y_var))
+                        )
+                        acc_c, op_c, rhs_c = _as_acc_update(in_if.body[0], expect_acc=cnt_var)
+                        if pair_ok and acc_c == cnt_var and isinstance(op_c, ast.Add) and _is_exact_int_const(rhs_c, 1):
+                            matched_inner_eq = True
+                elif is_bool_unique and i_var is not None and j_var is not None:
+                    # `if i != j and a[i] == a[j]: unique = False; [break]`
+                    t_in = in_if.test
+                    if (isinstance(t_in, ast.BoolOp) and isinstance(t_in.op, ast.And) and len(t_in.values) == 2
+                            and len(in_if.body) in (1, 2)
+                            and isinstance(in_if.body[0], ast.Assign) and len(in_if.body[0].targets) == 1
+                            and is_name(in_if.body[0].targets[0], cnt_var)
+                            and isinstance(in_if.body[0].value, ast.Constant) and in_if.body[0].value.value is False
+                            and (len(in_if.body) == 1 or isinstance(in_if.body[1], ast.Break))):
+                        c0, c1 = t_in.values
+                        neq_ok = (isinstance(c0, ast.Compare) and len(c0.ops) == 1 and isinstance(c0.ops[0], ast.NotEq)
+                                  and {ast.unparse(c0.left), ast.unparse(c0.comparators[0])} == {i_var, j_var})
+                        eq_ok = (isinstance(c1, ast.Compare) and len(c1.ops) == 1 and isinstance(c1.ops[0], ast.Eq)
+                                 and ((_is_seq_elem_expr(c1.left, A, i_var, elem_alias) and _is_seq_elem_expr(c1.comparators[0], A, j_var, y_var))
+                                      or (_is_seq_elem_expr(c1.comparators[0], A, i_var, elem_alias) and _is_seq_elem_expr(c1.left, A, j_var, y_var))))
+                        if neq_ok and eq_ok:
+                            matched_inner_eq = True
+                if not matched_inner_eq:
+                    continue
+                if not (isinstance(post_if, ast.If) and not post_if.orelse and len(post_if.body) >= 1):
+                    continue
+                after_names = _live_after_in_scope(scope, stmts, k + 1, start_idx=k)
+                loop_locals = {v for v in (i_var, x_var, elem_alias, j_var, y_var, cnt_var) if v is not None}
+                if loop_locals & after_names:
+                    continue
+                # Classify post_if condition & action
+                pt = post_if.test
+                cnt_cond_tpl = None
+                if is_bool_unique and is_name(pt, cnt_var):
+                    cnt_cond_tpl = "{c} == 1"
+                elif (is_int_zero and isinstance(pt, ast.Compare) and len(pt.ops) == 1 and len(pt.comparators) == 1
+                      and is_name(pt.left, cnt_var) and is_const_int(pt.comparators[0])):
+                    op_map = {ast.Eq: "==", ast.NotEq: "!=", ast.Gt: ">", ast.GtE: ">=", ast.Lt: "<", ast.LtE: "<="}
+                    op_sym = op_map.get(type(pt.ops[0]))
+                    if op_sym is not None:
+                        cnt_cond_tpl = f"{{c}} {op_sym} {pt.comparators[0].value}"
+
+                used = _all_names(tree)
+                cv = _fresh("_cnt", used); used.add(cv)
+                vv = _fresh("_v", used); used.add(vv)
+                iv = _fresh("_i", used); used.add(iv)
+                guard_c = f"isinstance({A}, (list, tuple, str)) and " + HASHSAFE.format(var=A)
+
+                # Action 1: Early return (`return a[i]` / `return x` / `return i`) — e.g. `b9_first_unique`!
+                if cnt_cond_tpl is not None and len(post_if.body) == 1 and isinstance(post_if.body[0], ast.Return) and post_if.body[0].value is not None:
+                    rv = post_if.body[0].value
+                    cond_s = cnt_cond_tpl.format(c=f"{cv}[{vv}]")
+                    if _is_seq_elem_expr(rv, A, i_var, elem_alias):
+                        fast_code = f"{cv} = collections.Counter({A})\nfor {vv} in {A}:\n    if {cond_s}:\n        return {vv}"
+                    elif i_var is not None and is_name(rv, i_var):
+                        fast_code = f"{cv} = collections.Counter({A})\nfor {iv}, {vv} in enumerate({A}):\n    if {cond_s}:\n        return {iv}"
+                    else:
+                        fast_code = None
+                    if fast_code is not None:
+                        # Include trailing `return <default>` inside fast branch if immediately following `outer`!
+                        has_next_ret = (k + 1 < len(stmts) and isinstance(stmts[k + 1], ast.Return))
+                        if has_next_ret:
+                            fast_code += "\n" + ast.unparse(stmts[k + 1])
+                        wrapped = [ast.fix_missing_locations(ast.If(
+                            test=ast.parse(guard_c, mode="eval").body,
+                            body=ast.parse(fast_code).body,
+                            orelse=[copy.deepcopy(outer)],
+                        ))]
+                        changes.append(("replace_region", fn.name if fn else None, (stmts, k, 1, wrapped, ["collections"]), Change(
+                            "Nested frequency scan → `collections.Counter` + single pass (`O(n²)` → `O(n)`)",
+                            f"Counting occurrences of each `{A}[i]` with an inner loop takes O(n²). Building `collections.Counter({A})` once in C and scanning `{A}` once preserves exact element order and type in O(n).",
+                            fn.name if fn else "<module>", ast.unparse(outer), _stmts_src(wrapped))))
+                        continue
+
+                # Action 2: Append matching elements `out.append(a[i])` -> list comprehension over Counter
+                if (cnt_cond_tpl is not None and len(post_if.body) == 1 and isinstance(post_if.body[0], ast.Expr)
+                        and isinstance(post_if.body[0].value, ast.Call) and call_name(post_if.body[0].value) == ".append"
+                        and isinstance(post_if.body[0].value.func.value, ast.Name)
+                        and len(post_if.body[0].value.args) == 1
+                        and _is_seq_elem_expr(post_if.body[0].value.args[0], A, i_var, elem_alias)):
+                    out_nm = post_if.body[0].value.func.value.id
+                    if out_nm != A:
+                        cond_s = cnt_cond_tpl.format(c=f"{cv}[{vv}]")
+                        fast_code = f"{cv} = collections.Counter({A})\n{out_nm}.extend({vv} for {vv} in {A} if {cond_s})"
+                        wrapped = [ast.fix_missing_locations(ast.If(
+                            test=ast.parse(guard_c, mode="eval").body,
+                            body=ast.parse(fast_code).body,
+                            orelse=[copy.deepcopy(outer)],
+                        ))]
+                        changes.append(("replace_region", fn.name if fn else None, (stmts, k, 1, wrapped, ["collections"]), Change(
+                            "Nested frequency filter → `collections.Counter` + single pass (`O(n²)` → `O(n)`)",
+                            f"Tallying `{A}` once with `collections.Counter` turns the quadratic filter into a linear pass.",
+                            fn.name if fn else "<module>", ast.unparse(outer), _stmts_src(wrapped))))
+                        continue
     return changes
 
 
@@ -1712,6 +2015,55 @@ def t_nested_equality(tree):
             f"Scanning `{B}` for every element of the outer loop is O(n·m). A set built once turns the inner loop into an O(1) `in` check.",
             fn.name if fn else "<module>", ast.unparse(inner), f"if {x} in {set_name}:\n    ...")))
         break  # one at a time; re-run picks up more
+
+    # Index-based or element-based nested overlap test:
+    # `for i in range(len(A)): for j in range(len(B)): if A[i] == B[j]: return Bool` + `return not Bool`
+    if not changes:
+        for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+            fn = scope if isinstance(scope, ast.FunctionDef) else None
+            alias = len_aliases(scope)
+            for _, stmts in _iter_owned_stmt_lists(scope):
+                for k in range(len(stmts) - 1):
+                    outer, nxt = stmts[k], stmts[k + 1]
+                    if in_generated_fallback(outer) or not isinstance(nxt, ast.Return) or not isinstance(nxt.value, ast.Constant) or not isinstance(nxt.value.value, bool):
+                        continue
+                    om = _match_seq_iter_elem(outer, alias)
+                    if om is None or len(outer.body) != 1:
+                        continue
+                    A, i_v, x_v = om
+                    im = _match_seq_iter_elem(outer.body[0], alias)
+                    if im is None or len(outer.body[0].body) != 1:
+                        continue
+                    B, j_v, y_v = im
+                    iff = outer.body[0].body[0]
+                    if not (isinstance(iff, ast.If) and not iff.orelse and len(iff.body) == 1
+                            and isinstance(iff.body[0], ast.Return) and isinstance(iff.body[0].value, ast.Constant)
+                            and isinstance(iff.body[0].value.value, bool) and iff.body[0].value.value != nxt.value.value):
+                        continue
+                    tc = iff.test
+                    if not (isinstance(tc, ast.Compare) and len(tc.ops) == 1 and isinstance(tc.ops[0], ast.Eq)):
+                        continue
+                    L_c, R_c = tc.left, tc.comparators[0]
+                    ok_ab = (
+                        (_is_seq_elem_expr(L_c, A, i_v, x_v) and _is_seq_elem_expr(R_c, B, j_v, y_v))
+                        or (_is_seq_elem_expr(R_c, A, i_v, x_v) and _is_seq_elem_expr(L_c, B, j_v, y_v))
+                    )
+                    if not ok_ab:
+                        continue
+                    found_val = iff.body[0].value.value
+                    expr_s = f"not set({A}).isdisjoint({B})" if found_val else f"set({A}).isdisjoint({B})"
+                    guard_ab = (f"isinstance({A}, (list, tuple, str)) and isinstance({B}, (list, tuple, str)) and "
+                                + HASHSAFE.format(var=A) + " and " + HASHSAFE.format(var=B))
+                    wrapped = [ast.fix_missing_locations(ast.If(
+                        test=ast.parse(guard_ab, mode="eval").body,
+                        body=ast.parse(f"return {expr_s}").body,
+                        orelse=[copy.deepcopy(outer), copy.deepcopy(nxt)],
+                    ))]
+                    changes.append(("replace_region", fn.name if fn else None, (stmts, k, 2, wrapped, []), Change(
+                        "Nested overlap scan → `not set(A).isdisjoint(B)` (`O(n·m)` → `O(n + m)`)",
+                        f"Checking every `(A[i], B[j])` pair takes O(n·m). `set({A}).isdisjoint({B})` hashes `{A}` in C and short-circuits on the first shared element in O(n + m).",
+                        fn.name if fn else "<module>", _stmts_src([outer, nxt]), _stmts_src(wrapped))))
+                    break
     return changes
 
 
@@ -2050,9 +2402,7 @@ def t_direct_join(tree):
     changes = []
     for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
         fn = scope if isinstance(scope, ast.FunctionDef) else None
-        for _, stmts in iter_stmt_lists(scope):
-            if _enclosing_function(stmts[0]) is not fn if stmts else False:
-                continue
+        for _, stmts in _iter_owned_stmt_lists(scope):
             i = 0
             while i < len(stmts) - 1:
                 s1, s2 = stmts[i], stmts[i + 1]
@@ -2064,7 +2414,7 @@ def t_direct_join(tree):
                         and isinstance(s2, ast.For) and isinstance(s2.target, ast.Name) and not s2.orelse):
                     var = s1.targets[0].id
                     loop_var = s2.target.id
-                    after_names = set().union(*(node_names(st) for st in stmts[i + 2:])) if i + 2 < len(stmts) else set()
+                    after_names = _live_after_in_scope(scope, stmts, i + 2)
                     if var not in node_names(s2.iter) and loop_var != var and loop_var not in after_names:
                         cond = None
                         act = None
@@ -2144,8 +2494,10 @@ def t_fast_io(tree):
 def t_string_join(tree):
     changes = []
     for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
-        for _, stmts in iter_stmt_lists(scope):
+        for _, stmts in _iter_owned_stmt_lists(scope):
             for k, s in enumerate(stmts):
+                if in_generated_fallback(s):
+                    continue
                 if not (isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name) and isinstance(s.value, ast.Constant) and s.value.value == ""):
                     continue
                 name = s.targets[0].id
@@ -2333,11 +2685,325 @@ def apply_deque(tree, payload):
     _ensure_import(tree, "collections", "deque")
 
 
-# ---- T11: closed-form arithmetic loops -----------------------------------------
+# ---- T11: closed-form arithmetic, digit, and bit-manipulation loops ------------
+def _is_div10_update(stmt, n_name):
+    if isinstance(stmt, ast.AugAssign) and is_name(stmt.target, n_name) and isinstance(stmt.op, ast.FloorDiv):
+        return _is_exact_int_const(stmt.value, 10)
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and is_name(stmt.targets[0], n_name):
+        v = stmt.value
+        if isinstance(v, ast.Call) and is_name(v.func, "int") and len(v.args) == 1 and not v.keywords:
+            v = v.args[0]
+        if isinstance(v, ast.BinOp) and isinstance(v.op, ast.FloorDiv) and is_name(v.left, n_name) and _is_exact_int_const(v.right, 10):
+            return True
+    return False
+
+
+def _is_mod10_of(expr, n_name):
+    return (
+        isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mod)
+        and is_name(expr.left, n_name) and _is_exact_int_const(expr.right, 10)
+    )
+
+
+def _while_pos_or_nonzero(test_node):
+    """If `test_node` is `n > 0`, `n >= 1`, `n != 0`, or `n`, return `(n_name, mode)` where mode in ('pos', 'nz')."""
+    if isinstance(test_node, ast.Name):
+        return test_node.id, "nz"
+    if isinstance(test_node, ast.Compare) and len(test_node.ops) == 1 and len(test_node.comparators) == 1:
+        L, op, R = test_node.left, test_node.ops[0], test_node.comparators[0]
+        if isinstance(L, ast.Name) and _is_exact_int_const(R, 0):
+            if isinstance(op, ast.Gt):
+                return L.id, "pos"
+            if isinstance(op, ast.NotEq):
+                return L.id, "nz"
+        if isinstance(L, ast.Name) and _is_exact_int_const(R, 1) and isinstance(op, ast.GtE):
+            return L.id, "pos"
+    return None, None
+
+
 def t_closed_form(tree):
     changes = []
     for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
-        for _, stmts in iter_stmt_lists(scope):
+        fn = scope if isinstance(scope, ast.FunctionDef) else None
+        for _, stmts in _iter_owned_stmt_lists(scope):
+            # A) Init + While / For digit, bit, power-of-2, and modular-pow closed forms
+            for k in range(len(stmts) - 1):
+                init, lp = stmts[k], stmts[k + 1]
+                if in_generated_fallback(init):
+                    continue
+                if not (isinstance(init, ast.Assign) and len(init.targets) == 1 and isinstance(init.targets[0], ast.Name)):
+                    continue
+                acc = init.targets[0].id
+                after_names = _live_after_in_scope(scope, stmts, k + 2)
+
+                # A1) `while` digit sum (`b2`), digit reverse (`MBPP/56`), popcount (`MBPP/224`), next power of 2 (`MBPP/167`)
+                if isinstance(lp, ast.While) and not lp.orelse:
+                    n_var, wmode = _while_pos_or_nonzero(lp.test)
+                    if n_var is not None and n_var != acc and is_const_int(init.value):
+                        init_v = init.value.value
+                        wb = lp.body
+                        used = _all_names(tree)
+                        bv = _fresh("_b", used); used.add(bv)
+                        n_live = n_var in after_names
+                        n_zero_line = f"\n    {n_var} = 0" if n_live else ""
+
+                        # Digit sum: `s += n % 10; n //= 10` OR `d = n % 10; s += d; n //= 10`
+                        d_alias = None
+                        is_dsum = False
+                        if len(wb) == 2 and _is_div10_update(wb[1], n_var):
+                            a_c, op_c, rhs_c = _as_acc_update(wb[0], expect_acc=acc)
+                            if a_c == acc and isinstance(op_c, ast.Add) and _is_mod10_of(rhs_c, n_var):
+                                is_dsum = True
+                        elif (len(wb) == 3 and isinstance(wb[0], ast.Assign) and len(wb[0].targets) == 1
+                              and isinstance(wb[0].targets[0], ast.Name) and _is_mod10_of(wb[0].value, n_var)
+                              and _is_div10_update(wb[2], n_var)):
+                            d_alias = wb[0].targets[0].id
+                            a_c, op_c, rhs_c = _as_acc_update(wb[1], expect_acc=acc)
+                            if d_alias not in after_names and a_c == acc and isinstance(op_c, ast.Add) and is_name(rhs_c, d_alias):
+                                is_dsum = True
+                        if is_dsum:
+                            base_s = f"{init_v} + " if init_v != 0 else ""
+                            guard_n = (f"type({n_var}) is int and {n_var}.bit_length() <= 14000"
+                                       if wmode == "pos"
+                                       else f"type({n_var}) is int and {n_var} >= 0 and {n_var}.bit_length() <= 14000")
+                            fast_dsum = (
+                                f"if {n_var} > 0:\n"
+                                f"    {bv} = str({n_var}).encode()\n"
+                                f"    {acc} = {base_s}sum({bv}) - 48 * len({bv}){n_zero_line}\n"
+                                f"else:\n"
+                                f"    {acc} = {init_v}"
+                            )
+                            wrapped = [ast.fix_missing_locations(ast.If(
+                                test=ast.parse(guard_n, mode="eval").body,
+                                body=ast.parse(fast_dsum).body,
+                                orelse=[copy.deepcopy(init), copy.deepcopy(lp)],
+                            ))]
+                            changes.append(("replace_region", fn.name if fn else None, (stmts, k, 2, wrapped, []), Change(
+                                "Base-10 digit-extraction loop → C-level ASCII digit sum",
+                                f"Repeated `% 10` and `//= 10` execute Python bytecode and multi-limb division per digit. Converting `{n_var}` once in C and summing its ASCII bytes (`sum(b) - 48 * len(b)`) runs inside CPython's C buffer loop.",
+                                fn.name if fn else "<module>", _stmts_src([init, lp]), _stmts_src(wrapped))))
+                            continue
+
+                        # Digit reversal (`rev = 0; while n > 0: [d = n % 10;] rev = rev * 10 + d; n //= 10`)
+                        is_drev = False
+                        if init_v == 0:
+                            rev_stmt = None
+                            rem_ok = None
+                            if len(wb) == 2 and _is_div10_update(wb[1], n_var):
+                                rev_stmt = wb[0]
+                                rem_ok = lambda e: _is_mod10_of(e, n_var)
+                            elif (len(wb) == 3 and isinstance(wb[0], ast.Assign) and len(wb[0].targets) == 1
+                                  and isinstance(wb[0].targets[0], ast.Name) and _is_mod10_of(wb[0].value, n_var)
+                                  and _is_div10_update(wb[2], n_var)):
+                                d_nm = wb[0].targets[0].id
+                                if d_nm not in after_names:
+                                    rev_stmt = wb[1]
+                                    rem_ok = lambda e, _d=d_nm: is_name(e, _d)
+                            if (rev_stmt is not None and isinstance(rev_stmt, ast.Assign)
+                                    and len(rev_stmt.targets) == 1 and is_name(rev_stmt.targets[0], acc)
+                                    and isinstance(rev_stmt.value, ast.BinOp) and isinstance(rev_stmt.value.op, ast.Add)):
+                                for mul_side, rem_side in ((rev_stmt.value.left, rev_stmt.value.right), (rev_stmt.value.right, rev_stmt.value.left)):
+                                    if (rem_ok(rem_side) and isinstance(mul_side, ast.BinOp) and isinstance(mul_side.op, ast.Mult)
+                                            and ((is_name(mul_side.left, acc) and _is_exact_int_const(mul_side.right, 10))
+                                                 or (is_name(mul_side.right, acc) and _is_exact_int_const(mul_side.left, 10)))):
+                                        is_drev = True
+                        if is_drev:
+                            guard_n = (f"type({n_var}) is int and {n_var}.bit_length() <= 14000"
+                                       if wmode == "pos"
+                                       else f"type({n_var}) is int and {n_var} >= 0 and {n_var}.bit_length() <= 14000")
+                            fast_drev = (
+                                f"if {n_var} > 0:\n"
+                                f"    {acc} = int(str({n_var})[::-1]){n_zero_line}\n"
+                                f"else:\n"
+                                f"    {acc} = 0"
+                            )
+                            wrapped = [ast.fix_missing_locations(ast.If(
+                                test=ast.parse(guard_n, mode="eval").body,
+                                body=ast.parse(fast_drev).body,
+                                orelse=[copy.deepcopy(init), copy.deepcopy(lp)],
+                            ))]
+                            changes.append(("replace_region", fn.name if fn else None, (stmts, k, 2, wrapped, []), Change(
+                                "Base-10 digit-reversal loop → C-level string slice reversal",
+                                f"`int(str({n_var})[::-1])` performs base conversion and buffer reversal entirely in C instead of per-digit Python arithmetic.",
+                                fn.name if fn else "<module>", _stmts_src([init, lp]), _stmts_src(wrapped))))
+                            continue
+
+                        # Popcount / set-bits (`cnt = 0; while n: cnt += n & 1; n >>= 1` OR `n &= n - 1; cnt += 1`)
+                        is_popcnt = False
+                        if len(wb) == 2:
+                            # Form 1: `cnt += n & 1; n >>= 1`
+                            a_c, op_c, rhs_c = _as_acc_update(wb[0], expect_acc=acc)
+                            shr_ok = (
+                                (isinstance(wb[1], ast.AugAssign) and is_name(wb[1].target, n_var) and isinstance(wb[1].op, ast.RShift) and _is_exact_int_const(wb[1].value, 1))
+                                or (isinstance(wb[1], ast.Assign) and len(wb[1].targets) == 1 and is_name(wb[1].targets[0], n_var)
+                                    and isinstance(wb[1].value, ast.BinOp) and isinstance(wb[1].value.op, ast.RShift)
+                                    and is_name(wb[1].value.left, n_var) and _is_exact_int_const(wb[1].value.right, 1))
+                            )
+                            if (shr_ok and a_c == acc and isinstance(op_c, ast.Add)
+                                    and isinstance(rhs_c, ast.BinOp) and isinstance(rhs_c.op, ast.BitAnd)
+                                    and ((is_name(rhs_c.left, n_var) and _is_exact_int_const(rhs_c.right, 1))
+                                         or (is_name(rhs_c.right, n_var) and _is_exact_int_const(rhs_c.left, 1)))):
+                                is_popcnt = True
+                            # Form 2 (Brian Kernighan): `n &= n - 1; cnt += 1` (either order)
+                            for st_and, st_inc in ((wb[0], wb[1]), (wb[1], wb[0])):
+                                a_i, op_i, rhs_i = _as_acc_update(st_inc, expect_acc=acc)
+                                if not (a_i == acc and isinstance(op_i, ast.Add) and _is_exact_int_const(rhs_i, 1)):
+                                    continue
+                                if (isinstance(st_and, ast.AugAssign) and is_name(st_and.target, n_var) and isinstance(st_and.op, ast.BitAnd)
+                                        and isinstance(st_and.value, ast.BinOp) and isinstance(st_and.value.op, ast.Sub)
+                                        and is_name(st_and.value.left, n_var) and _is_exact_int_const(st_and.value.right, 1)):
+                                    is_popcnt = True
+                                elif (isinstance(st_and, ast.Assign) and len(st_and.targets) == 1 and is_name(st_and.targets[0], n_var)
+                                      and isinstance(st_and.value, ast.BinOp) and isinstance(st_and.value.op, ast.BitAnd)
+                                      and is_name(st_and.value.left, n_var) and isinstance(st_and.value.right, ast.BinOp)
+                                      and isinstance(st_and.value.right.op, ast.Sub) and is_name(st_and.value.right.left, n_var)
+                                      and _is_exact_int_const(st_and.value.right.right, 1)):
+                                    is_popcnt = True
+                        if is_popcnt:
+                            base_s = f"{init_v} + " if init_v != 0 else ""
+                            guard_p = f"type({n_var}) is int" if wmode == "pos" else f"type({n_var}) is int and {n_var} >= 0"
+                            fast_pop = (
+                                f"if {n_var} > 0:\n"
+                                f"    {acc} = {base_s}{n_var}.bit_count(){n_zero_line}\n"
+                                f"else:\n"
+                                f"    {acc} = {init_v}"
+                            )
+                            wrapped = [ast.fix_missing_locations(ast.If(
+                                test=ast.parse(guard_p, mode="eval").body,
+                                body=ast.parse(fast_pop).body,
+                                orelse=[copy.deepcopy(init), copy.deepcopy(lp)],
+                            ))]
+                            changes.append(("replace_region", fn.name if fn else None, (stmts, k, 2, wrapped, []), Change(
+                                "Bit-counting loop → `int.bit_count()` (`O(log n)` → hardware popcount)",
+                                f"Python 3.10+ `int.bit_count()` counts set bits directly using native CPU popcount instructions in C.",
+                                fn.name if fn else "<module>", _stmts_src([init, lp]), _stmts_src(wrapped))))
+                            continue
+
+                    # Next power of 2: `p = 1; while p < n: p <<= 1` (or `p *= 2`)
+                    if (_is_exact_int_const(init.value, 1) and len(lp.body) == 1
+                            and isinstance(lp.test, ast.Compare) and len(lp.test.ops) == 1
+                            and isinstance(lp.test.ops[0], ast.Lt) and is_name(lp.test.left, acc)
+                            and isinstance(lp.test.comparators[0], ast.Name) and lp.test.comparators[0].id != acc):
+                        lim_nm = lp.test.comparators[0].id
+                        st0 = lp.body[0]
+                        is_dbl = (
+                            (isinstance(st0, ast.AugAssign) and is_name(st0.target, acc) and isinstance(st0.op, ast.LShift) and _is_exact_int_const(st0.value, 1))
+                            or (isinstance(st0, ast.AugAssign) and is_name(st0.target, acc) and isinstance(st0.op, ast.Mult) and _is_exact_int_const(st0.value, 2))
+                            or (isinstance(st0, ast.Assign) and len(st0.targets) == 1 and is_name(st0.targets[0], acc)
+                                and isinstance(st0.value, ast.BinOp)
+                                and ((isinstance(st0.value.op, ast.LShift) and is_name(st0.value.left, acc) and _is_exact_int_const(st0.value.right, 1))
+                                     or (isinstance(st0.value.op, ast.Mult) and ((is_name(st0.value.left, acc) and _is_exact_int_const(st0.value.right, 2))
+                                                                                 or (is_name(st0.value.right, acc) and _is_exact_int_const(st0.value.left, 2))))))
+                        )
+                        if is_dbl:
+                            wrapped = [ast.fix_missing_locations(ast.If(
+                                test=ast.parse(f"type({lim_nm}) is int", mode="eval").body,
+                                body=ast.parse(f"{acc} = 1 if {lim_nm} <= 1 else 1 << ({lim_nm} - 1).bit_length()").body,
+                                orelse=[copy.deepcopy(init), copy.deepcopy(lp)],
+                            ))]
+                            changes.append(("replace_region", fn.name if fn else None, (stmts, k, 2, wrapped, []), Change(
+                                "Power-of-2 doubling loop → `(n - 1).bit_length()` (`O(log n)` → `O(1)`)",
+                                f"`1 << ({lim_nm} - 1).bit_length()` computes the smallest power of 2 ≥ `{lim_nm}` in O(1) via bit-length inspection.",
+                                fn.name if fn else "<module>", _stmts_src([init, lp]), _stmts_src(wrapped))))
+                            continue
+
+                # A2) `for` closed forms with `init`:
+                #  - Modular exponentiation `ret = 1; for _ in range(n): ret = (ret * base) % mod` (`HE/49`)
+                #  - Highest power of 2 `res = 0; for i in range(n, 0, -1): if (i & (i - 1)) == 0: res = i; break` (`MBPP/388`)
+                #  - String digit sum `s = 0; for c in str(n): s += int(c)` (`HE/84`)
+                if isinstance(lp, ast.For) and isinstance(lp.target, ast.Name) and not lp.orelse:
+                    lv = lp.target.id
+                    if lv not in after_names and is_const_int(init.value):
+                        init_v = init.value.value
+                        # Modular pow: `for _ in range(n): ret = (ret * base) % mod`
+                        if (isinstance(lp.iter, ast.Call) and is_name(lp.iter.func, "range")
+                                and len(lp.iter.args) == 1 and not lp.iter.keywords and len(lp.body) == 1):
+                            n_arg = lp.iter.args[0]
+                            st_m = lp.body[0]
+                            mod_base = mod_m = None
+                            if (isinstance(st_m, ast.Assign) and len(st_m.targets) == 1 and is_name(st_m.targets[0], acc)
+                                    and isinstance(st_m.value, ast.BinOp) and isinstance(st_m.value.op, ast.Mod)
+                                    and isinstance(st_m.value.left, ast.BinOp) and isinstance(st_m.value.left.op, ast.Mult)):
+                                ml, mr = st_m.value.left.left, st_m.value.left.right
+                                if is_name(ml, acc):
+                                    mod_base, mod_m = mr, st_m.value.right
+                                elif is_name(mr, acc):
+                                    mod_base, mod_m = ml, st_m.value.right
+                            if (mod_base is not None and _pure(n_arg) and _pure(mod_base) and _pure(mod_m)
+                                    and not ((node_names(n_arg) | node_names(mod_base) | node_names(mod_m)) & {acc, lv})):
+                                ns_s, bs_s, ms_s = ast.unparse(n_arg), ast.unparse(mod_base), ast.unparse(mod_m)
+                                core_pow = f"pow({bs_s}, {ns_s}, {ms_s})" if init_v == 1 else f"({init_v} * pow({bs_s}, {ns_s}, {ms_s})) % ({ms_s})"
+                                guard_mp = f"type({ns_s}) is int and type({bs_s}) is int and type({ms_s}) is int and (({ns_s}) <= 0 or ({ms_s}) != 0)"
+                                fast_mp = f"{acc} = {init_v} if ({ns_s}) <= 0 else {core_pow}"
+                                wrapped = [ast.fix_missing_locations(ast.If(
+                                    test=ast.parse(guard_mp, mode="eval").body,
+                                    body=ast.parse(fast_mp).body,
+                                    orelse=[copy.deepcopy(init), copy.deepcopy(lp)],
+                                ))]
+                                changes.append(("replace_region", fn.name if fn else None, (stmts, k, 2, wrapped, []), Change(
+                                    "Modular multiplication loop → `pow(base, exp, mod)` (`O(n)` → `O(log n)`)",
+                                    f"Built-in 3-argument `pow({bs_s}, {ns_s}, {ms_s})` uses C binary modular exponentiation in O(log n) instead of O(n) modular multiplications.",
+                                    fn.name if fn else "<module>", _stmts_src([init, lp]), _stmts_src(wrapped))))
+                                continue
+
+                        # Highest power of 2 <= n: `res = 0; for i in range(n, 0, -1): if (i & (i - 1)) == 0: res = i; break`
+                        if (isinstance(lp.iter, ast.Call) and is_name(lp.iter.func, "range")
+                                and len(lp.iter.args) == 3 and not lp.iter.keywords
+                                and _is_exact_int_const(lp.iter.args[1], 0)
+                                and is_const_int(lp.iter.args[2]) and lp.iter.args[2].value == -1
+                                and len(lp.body) == 1 and isinstance(lp.body[0], ast.If) and not lp.body[0].orelse):
+                            n_arg = lp.iter.args[0]
+                            iff_h = lp.body[0]
+                            if (_pure(n_arg) and acc not in node_names(n_arg) and len(iff_h.body) == 2
+                                    and isinstance(iff_h.body[0], ast.Assign) and len(iff_h.body[0].targets) == 1
+                                    and is_name(iff_h.body[0].targets[0], acc) and is_name(iff_h.body[0].value, lv)
+                                    and isinstance(iff_h.body[1], ast.Break)):
+                                th = iff_h.test
+                                is_pow2_chk = False
+                                if (isinstance(th, ast.Compare) and len(th.ops) == 1 and isinstance(th.ops[0], ast.Eq)
+                                        and _is_exact_int_const(th.comparators[0], 0)
+                                        and isinstance(th.left, ast.BinOp) and isinstance(th.left.op, ast.BitAnd)
+                                        and is_name(th.left.left, lv) and isinstance(th.left.right, ast.BinOp)
+                                        and isinstance(th.left.right.op, ast.Sub) and is_name(th.left.right.left, lv)
+                                        and _is_exact_int_const(th.left.right.right, 1)):
+                                    is_pow2_chk = True
+                                if is_pow2_chk:
+                                    ns_s = ast.unparse(n_arg)
+                                    wrapped = [ast.fix_missing_locations(ast.If(
+                                        test=ast.parse(f"type({ns_s}) is int", mode="eval").body,
+                                        body=ast.parse(f"{acc} = {init_v} if ({ns_s}) <= 0 else 1 << ({ns_s}).bit_length() - 1").body,
+                                        orelse=[copy.deepcopy(init), copy.deepcopy(lp)],
+                                    ))]
+                                    changes.append(("replace_region", fn.name if fn else None, (stmts, k, 2, wrapped, []), Change(
+                                        "Downward power-of-2 scan → `1 << (n.bit_length() - 1)` (`O(n)` → `O(1)`)",
+                                        f"Scanning downward from `{ns_s}` visits up to n/2 integers. `1 << ({ns_s}.bit_length() - 1)` extracts the highest set bit in O(1).",
+                                        fn.name if fn else "<module>", _stmts_src([init, lp]), _stmts_src(wrapped))))
+                                    continue
+
+                        # `s = 0; for c in str(n): s += int(c)`
+                        if (isinstance(lp.iter, ast.Call) and is_name(lp.iter.func, "str")
+                                and len(lp.iter.args) == 1 and not lp.iter.keywords
+                                and isinstance(lp.iter.args[0], ast.Name) and len(lp.body) == 1):
+                            n_nm = lp.iter.args[0].id
+                            a_c, op_c, rhs_c = _as_acc_update(lp.body[0], expect_acc=acc)
+                            if (n_nm != acc and a_c == acc and isinstance(op_c, ast.Add)
+                                    and isinstance(rhs_c, ast.Call) and is_name(rhs_c.func, "int")
+                                    and len(rhs_c.args) == 1 and not rhs_c.keywords and is_name(rhs_c.args[0], lv)):
+                                used = _all_names(tree)
+                                bv = _fresh("_b", used)
+                                base_s = f"{init_v} + " if init_v != 0 else ""
+                                fast_sd = f"{bv} = str({n_nm}).encode()\n{acc} = {base_s}sum({bv}) - 48 * len({bv})"
+                                wrapped = [ast.fix_missing_locations(ast.If(
+                                    test=ast.parse(f"type({n_nm}) is int and {n_nm} >= 0 and {n_nm}.bit_length() <= 14000", mode="eval").body,
+                                    body=ast.parse(fast_sd).body,
+                                    orelse=[copy.deepcopy(init), copy.deepcopy(lp)],
+                                ))]
+                                changes.append(("replace_region", fn.name if fn else None, (stmts, k, 2, wrapped, []), Change(
+                                    "String-digit loop → C-level ASCII byte sum",
+                                    f"Avoids calling `int(ch)` per digit by summing the ASCII byte buffer `str({n_nm}).encode()` directly in C.",
+                                    fn.name if fn else "<module>", _stmts_src([init, lp]), _stmts_src(wrapped), kind="constant")))
+                                continue
+
             for k, s in enumerate(stmts):
                 if in_generated_fallback(s):
                     continue
@@ -2437,6 +3103,15 @@ def t_closed_form(tree):
     return changes
 
 
+def _is_noop_orelse(orelse):
+    if not orelse:
+        return True
+    return all(
+        isinstance(st, ast.Pass) or (isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant))
+        for st in orelse
+    )
+
+
 def _peel_comp_clauses(lp, acc):
     """Peel 1 or more nested `for target in iter: [if cond:]` clauses down to a single leaf statement."""
     clauses = []
@@ -2448,7 +3123,7 @@ def _peel_comp_clauses(lp, acc):
         bound |= node_names(cur.target)
         ifs = []
         body = cur.body
-        while len(body) == 1 and isinstance(body[0], ast.If) and not body[0].orelse:
+        while len(body) == 1 and isinstance(body[0], ast.If) and _is_noop_orelse(body[0].orelse):
             if acc in node_names(body[0].test):
                 return None, None, set()
             ifs.append(ast.unparse(body[0].test))
@@ -2461,6 +3136,161 @@ def _peel_comp_clauses(lp, acc):
         else:
             return None, None, set()
     return None, None, set()
+
+
+def _col_len_aliases(scope):
+    """Map local variable `cols` -> `(mat_name, cols_expr_src)` when `cols = len(m[0])` once in `scope`."""
+    counts = {}
+    for n in ast.walk(scope):
+        if isinstance(n, ast.Assign):
+            for t in n.targets:
+                for nm in node_names(t):
+                    counts[nm] = counts.get(nm, 0) + 1
+        elif isinstance(n, ast.AugAssign):
+            for nm in node_names(n.target):
+                counts[nm] = counts.get(nm, 0) + 1
+    out = {}
+    for n in ast.walk(scope):
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+            nm = n.targets[0].id
+            v = n.value
+            if (counts.get(nm, 0) == 1 and isinstance(v, ast.Call) and is_name(v.func, "len")
+                    and len(v.args) == 1 and isinstance(v.args[0], ast.Subscript)
+                    and isinstance(v.args[0].value, ast.Name) and _is_exact_int_const(v.args[0].slice, 0)):
+                out[nm] = v.args[0].value.id
+    return out
+
+
+def _is_col_len_of(expr, mat_name, col_alias):
+    if isinstance(expr, ast.Name) and col_alias.get(expr.id) == mat_name:
+        return True
+    return (
+        isinstance(expr, ast.Call) and is_name(expr.func, "len") and len(expr.args) == 1
+        and isinstance(expr.args[0], ast.Subscript) and is_name(expr.args[0].value, mat_name)
+        and _is_exact_int_const(expr.args[0].slice, 0)
+    )
+
+
+def _match_transpose_loop(init, lp, alias, col_alias, after_names):
+    """Match `b6_transpose`:
+      `out = []`
+      `for c in range(cols):`
+          `row = []`
+          `for r in range(rows):`
+              `row.append(m[r][c])`
+          `out.append(row)`
+    Returns `(out_name, m_name, cols_src)` or None."""
+    if not (isinstance(init, ast.Assign) and len(init.targets) == 1 and isinstance(init.targets[0], ast.Name)
+            and isinstance(init.value, ast.List) and not init.value.elts):
+        return None
+    out_nm = init.targets[0].id
+    if not (isinstance(lp, ast.For) and isinstance(lp.target, ast.Name) and not lp.orelse):
+        return None
+    c_var = lp.target.id
+    if not (isinstance(lp.iter, ast.Call) and is_name(lp.iter.func, "range") and len(lp.iter.args) == 1 and not lp.iter.keywords):
+        return None
+    cols_expr = lp.iter.args[0]
+
+    # Case A: explicit inner row loop `row = []; for r in ...: row.append(m[r][c]); out.append(row)`
+    if len(lp.body) == 3:
+        r_init, r_lp, out_app = lp.body
+        if not (isinstance(r_init, ast.Assign) and len(r_init.targets) == 1 and isinstance(r_init.targets[0], ast.Name)
+                and isinstance(r_init.value, ast.List) and not r_init.value.elts):
+            return None
+        row_nm = r_init.targets[0].id
+        if len({out_nm, c_var, row_nm}) != 3:
+            return None
+        if not (isinstance(out_app, ast.Expr) and isinstance(out_app.value, ast.Call)
+                and call_name(out_app.value) == ".append" and is_name(out_app.value.func.value, out_nm)
+                and len(out_app.value.args) == 1 and is_name(out_app.value.args[0], row_nm)):
+            return None
+        if not (isinstance(r_lp, ast.For) and isinstance(r_lp.target, ast.Name) and not r_lp.orelse and len(r_lp.body) == 1):
+            return None
+        r_var = r_lp.target.id
+        in_st = r_lp.body[0]
+        if not (isinstance(in_st, ast.Expr) and isinstance(in_st.value, ast.Call)
+                and call_name(in_st.value) == ".append" and is_name(in_st.value.func.value, row_nm)
+                and len(in_st.value.args) == 1):
+            return None
+        elt = in_st.value.args[0]
+        m_nm = None
+        # Either `for r in range(rows): row.append(m[r][c])` OR `for r_row in m: row.append(r_row[c])`
+        if (isinstance(r_lp.iter, ast.Call) and is_name(r_lp.iter.func, "range") and len(r_lp.iter.args) == 1
+                and not r_lp.iter.keywords
+                and isinstance(elt, ast.Subscript) and is_name(elt.slice, c_var)
+                and isinstance(elt.value, ast.Subscript) and isinstance(elt.value.value, ast.Name)
+                and is_name(elt.value.slice, r_var)):
+            cand_m = elt.value.value.id
+            if _is_len_of(r_lp.iter.args[0], cand_m, alias) and _is_col_len_of(cols_expr, cand_m, col_alias):
+                m_nm = cand_m
+        elif (isinstance(r_lp.iter, ast.Name) and isinstance(elt, ast.Subscript)
+              and is_name(elt.value, r_var) and is_name(elt.slice, c_var)):
+            cand_m = r_lp.iter.id
+            if _is_col_len_of(cols_expr, cand_m, col_alias):
+                m_nm = cand_m
+        if m_nm and m_nm not in {out_nm, c_var, row_nm, r_var} and not ({c_var, row_nm, r_var} & after_names):
+            return out_nm, m_nm, ast.unparse(cols_expr)
+
+    # Case B: `out = []; for c in range(cols): out.append([m[r][c] for r in range(rows)])`
+    if len(lp.body) == 1 and isinstance(lp.body[0], ast.Expr) and isinstance(lp.body[0].value, ast.Call):
+        ap = lp.body[0].value
+        if (call_name(ap) == ".append" and is_name(ap.func.value, out_nm) and len(ap.args) == 1
+                and isinstance(ap.args[0], ast.ListComp) and len(ap.args[0].generators) == 1
+                and not ap.args[0].generators[0].ifs):
+            lc = ap.args[0]
+            g = lc.generators[0]
+            if isinstance(g.target, ast.Name):
+                r_var = g.target.id
+                elt = lc.elt
+                m_nm = None
+                if (isinstance(g.iter, ast.Call) and is_name(g.iter.func, "range") and len(g.iter.args) == 1
+                        and isinstance(elt, ast.Subscript) and is_name(elt.slice, c_var)
+                        and isinstance(elt.value, ast.Subscript) and isinstance(elt.value.value, ast.Name)
+                        and is_name(elt.value.slice, r_var)):
+                    cand_m = elt.value.value.id
+                    if _is_len_of(g.iter.args[0], cand_m, alias) and _is_col_len_of(cols_expr, cand_m, col_alias):
+                        m_nm = cand_m
+                elif isinstance(g.iter, ast.Name) and isinstance(elt, ast.Subscript) and is_name(elt.value, r_var) and is_name(elt.slice, c_var):
+                    cand_m = g.iter.id
+                    if _is_col_len_of(cols_expr, cand_m, col_alias):
+                        m_nm = cand_m
+                if m_nm and m_nm not in {out_nm, c_var, r_var} and (c_var not in after_names):
+                    return out_nm, m_nm, ast.unparse(cols_expr)
+    return None
+
+
+def _match_transpose_listcomp(lc, alias, col_alias):
+    """Match `[[m[r][c] for r in range(rows)] for c in range(cols)]` or `[[row[c] for row in m] for c in range(cols)]`."""
+    if not (isinstance(lc, ast.ListComp) and len(lc.generators) == 1 and not lc.generators[0].ifs and not lc.generators[0].is_async):
+        return None
+    g_out = lc.generators[0]
+    if not (isinstance(g_out.target, ast.Name) and isinstance(g_out.iter, ast.Call) and is_name(g_out.iter.func, "range")
+            and len(g_out.iter.args) == 1 and not g_out.iter.keywords):
+        return None
+    c_var = g_out.target.id
+    cols_expr = g_out.iter.args[0]
+    in_lc = lc.elt
+    if not (isinstance(in_lc, ast.ListComp) and len(in_lc.generators) == 1 and not in_lc.generators[0].ifs and not in_lc.generators[0].is_async):
+        return None
+    g_in = in_lc.generators[0]
+    if not isinstance(g_in.target, ast.Name) or g_in.target.id == c_var:
+        return None
+    r_var = g_in.target.id
+    elt = in_lc.elt
+    m_nm = None
+    if (isinstance(g_in.iter, ast.Call) and is_name(g_in.iter.func, "range") and len(g_in.iter.args) == 1 and not g_in.iter.keywords
+            and isinstance(elt, ast.Subscript) and is_name(elt.slice, c_var)
+            and isinstance(elt.value, ast.Subscript) and isinstance(elt.value.value, ast.Name) and is_name(elt.value.slice, r_var)):
+        cand_m = elt.value.value.id
+        if _is_len_of(g_in.iter.args[0], cand_m, alias) and _is_col_len_of(cols_expr, cand_m, col_alias):
+            m_nm = cand_m
+    elif isinstance(g_in.iter, ast.Name) and isinstance(elt, ast.Subscript) and is_name(elt.value, r_var) and is_name(elt.slice, c_var):
+        cand_m = g_in.iter.id
+        if _is_col_len_of(cols_expr, cand_m, col_alias):
+            m_nm = cand_m
+    if m_nm and m_nm not in {c_var, r_var}:
+        return m_nm, ast.unparse(cols_expr)
+    return None
 
 
 # ---- T12: idiomatic constant-factor & multi-clause comprehension rewrites ------
@@ -2480,24 +3310,218 @@ def t_idioms(tree):
                 changes.append(("literal_set", fn.name if fn else None, (cmp_node, rhs), Change(
                     "Membership in a literal list → set literal", "Checking membership in a constant list is a linear scan; a set literal is hashed and folded into a constant by the compiler.",
                     fn.name if fn else "<module>", ast.unparse(cmp_node), ast.unparse(cmp_node).replace(ast.unparse(rhs), "{" + ", ".join(ast.unparse(e) for e in rhs.elts) + "}"), kind="constant")))
-    # accumulation & comprehension loops (single-level and multi-level nested loops)
+    # accumulation, transpose, running-prefix, & comprehension loops (single-level and multi-level nested)
     for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
         fn = scope if isinstance(scope, ast.FunctionDef) else None
         alias = len_aliases(scope)
-        for _, stmts in iter_stmt_lists(scope):
-            if _enclosing_function(stmts[0]) is not fn if stmts else False:
-                continue
+        col_alias = _col_len_aliases(scope)
+        shadowed_builtins = names_written(scope) & {"min", "max", "sum", "list", "zip", "len"}
+
+        # Nested listcomp transpose `return [[m[r][c] ...] ...]` or `out = [[m[r][c] ...] ...]`
+        for _, stmts in _iter_owned_stmt_lists(scope):
+            for k, st_lc in enumerate(stmts):
+                if in_generated_fallback(st_lc) or ("zip" in shadowed_builtins or "list" in shadowed_builtins):
+                    continue
+                lc_node = None
+                lhs_nm = None
+                if isinstance(st_lc, ast.Return) and isinstance(st_lc.value, ast.ListComp):
+                    lc_node = st_lc.value
+                elif isinstance(st_lc, ast.Assign) and len(st_lc.targets) == 1 and isinstance(st_lc.targets[0], ast.Name) and isinstance(st_lc.value, ast.ListComp):
+                    lc_node = st_lc.value
+                    lhs_nm = st_lc.targets[0].id
+                if lc_node is not None:
+                    tm = _match_transpose_listcomp(lc_node, alias, col_alias)
+                    if tm is not None:
+                        m_nm, cols_s = tm
+                        used = _all_names(tree)
+                        cv = _fresh("_c", used); used.add(cv)
+                        rv = _fresh("_r", used)
+                        guard_tr = (f"isinstance({m_nm}, (list, tuple)) and {m_nm} and isinstance({m_nm}[0], (list, tuple, str)) "
+                                    f"and all(isinstance({rv}, (list, tuple, str)) and len({rv}) == ({cols_s}) for {rv} in {m_nm})")
+                        fast_tr = f"[list({cv}) for {cv} in zip(*{m_nm})]"
+                        act_tr = f"return {fast_tr}" if lhs_nm is None else f"{lhs_nm} = {fast_tr}"
+                        wrapped = [ast.fix_missing_locations(ast.If(
+                            test=ast.parse(guard_tr, mode="eval").body,
+                            body=ast.parse(act_tr).body,
+                            orelse=[copy.deepcopy(st_lc)],
+                        ))]
+                        changes.append(("replace_stmt", fn.name if fn else None, (stmts, k, wrapped), Change(
+                            "Matrix transpose comprehension → `[list(c) for c in zip(*m)]`",
+                            f"`zip(*{m_nm})` gathers every column directly inside CPython's C `zip_next` iterator instead of double-indexed Python subscripting.",
+                            fn.name if fn else "<module>", ast.unparse(st_lc), _stmts_src(wrapped))))
+
+            # Set union rebind in loop: `for x in ...: s = s | {x}` -> `s.add(x)` (`O(n²)` -> `O(n)`)
+            local_empty_sets = {
+                st.targets[0].id for st in stmts
+                if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name)
+                and isinstance(st.value, ast.Call) and is_name(st.value.func, "set") and not st.value.args and not st.value.keywords
+            }
+            if local_empty_sets:
+                for k, st_lp in enumerate(stmts):
+                    if not isinstance(st_lp, (ast.For, ast.While)) or in_generated_fallback(st_lp):
+                        continue
+                    for sub_lst_owner, sub_lst in _iter_owned_stmt_lists(st_lp):
+                        for si, sub_st in enumerate(sub_lst):
+                            s_nm = elt_u = None
+                            if (isinstance(sub_st, ast.Assign) and len(sub_st.targets) == 1 and isinstance(sub_st.targets[0], ast.Name)
+                                    and sub_st.targets[0].id in local_empty_sets
+                                    and isinstance(sub_st.value, ast.BinOp) and isinstance(sub_st.value.op, ast.BitOr)):
+                                bl, br = sub_st.value.left, sub_st.value.right
+                                if is_name(bl, sub_st.targets[0].id) and isinstance(br, ast.Set) and len(br.elts) == 1 and not isinstance(br.elts[0], ast.Starred):
+                                    s_nm, elt_u = sub_st.targets[0].id, br.elts[0]
+                                elif is_name(br, sub_st.targets[0].id) and isinstance(bl, ast.Set) and len(bl.elts) == 1 and not isinstance(bl.elts[0], ast.Starred):
+                                    s_nm, elt_u = sub_st.targets[0].id, bl.elts[0]
+                            if s_nm is not None and s_nm not in node_names(elt_u):
+                                new_add = ast.parse(f"{s_nm}.add({ast.unparse(elt_u)})").body[0]
+                                changes.append(("replace_stmt", fn.name if fn else None, (sub_lst, si, [new_add]), Change(
+                                    f"Quadratic set union `{s_nm} = {s_nm} | {{...}}` → `{s_nm}.add(...)` (`O(n²)` → `O(n)`)",
+                                    f"`{s_nm} | {{x}}` allocates and copies the entire set on every step (O(n²)). `{s_nm}.add(x)` mutates the hash table in amortized O(1).",
+                                    fn.name if fn else "<module>", ast.unparse(sub_st), ast.unparse(new_add))))
+
+            # 3-statement idioms (`init1; init2; for ...`):
+            #  - Running prefix sum (`cur = 0; out = []; for x in arr: cur += x; out.append(cur)`)
+            #  - Running max / min (`running = None; out = []; for x in arr: ...; out.append(running)` — `HE/9`)
+            #  - Dual `(sum, math.prod)` (`s = 0; p = 1; for x in arr: s += x; p *= x` — `HE/8`)
+            for k in range(len(stmts) - 2):
+                s0, s1, lp3 = stmts[k], stmts[k + 1], stmts[k + 2]
+                if in_generated_fallback(s0) or not (isinstance(lp3, ast.For) and isinstance(lp3.target, ast.Name) and not lp3.orelse):
+                    continue
+                if not (isinstance(s0, ast.Assign) and len(s0.targets) == 1 and isinstance(s0.targets[0], ast.Name)
+                        and isinstance(s1, ast.Assign) and len(s1.targets) == 1 and isinstance(s1.targets[0], ast.Name)):
+                    continue
+                v0, v1 = s0.targets[0].id, s1.targets[0].id
+                xv = lp3.target.id
+                after3 = _live_after_in_scope(scope, stmts, k + 3)
+                if xv in after3 or len({v0, v1, xv}) != 3 or not _pure(lp3.iter) or ({v0, v1} & node_names(lp3.iter)):
+                    continue
+                it_s3 = ast.unparse(lp3.iter)
+
+                # Dual `(sum, math.prod)`: `s = 0; p = 1; for x in arr: s += x; p *= x`
+                if len(lp3.body) == 2 and "sum" not in shadowed_builtins and isinstance(lp3.iter, ast.Name):
+                    sum_nm = prod_nm = None
+                    if _is_exact_int_const(s0.value, 0) and _is_exact_int_const(s1.value, 1):
+                        sum_nm, prod_nm = v0, v1
+                    elif _is_exact_int_const(s1.value, 0) and _is_exact_int_const(s0.value, 1):
+                        sum_nm, prod_nm = v1, v0
+                    if sum_nm is not None:
+                        b_a, b_b = lp3.body
+                        u0 = _as_acc_update(b_a)
+                        u1 = _as_acc_update(b_b)
+                        got = {u0[0]: (u0[1], u0[2]), u1[0]: (u1[1], u1[2])}
+                        if (sum_nm in got and prod_nm in got
+                                and isinstance(got[sum_nm][0], ast.Add) and is_name(got[sum_nm][1], xv)
+                                and isinstance(got[prod_nm][0], ast.Mult) and is_name(got[prod_nm][1], xv)):
+                            used = _all_names(tree)
+                            ev = _fresh("_v", used)
+                            guard_sp = f"isinstance({it_s3}, (list, tuple)) and all(isinstance({ev}, (int, bool)) for {ev} in {it_s3})"
+                            fast_sp = f"{sum_nm} = sum({it_s3})\n{prod_nm} = math.prod({it_s3})"
+                            wrapped = [ast.fix_missing_locations(ast.If(
+                                test=ast.parse(guard_sp, mode="eval").body,
+                                body=ast.parse(fast_sp).body,
+                                orelse=[copy.deepcopy(s0), copy.deepcopy(s1), copy.deepcopy(lp3)],
+                            ))]
+                            changes.append(("replace_region", fn.name if fn else None, (stmts, k, 3, wrapped, ["math"]), Change(
+                                "Sum + product loop → `sum(...)` and `math.prod(...)`",
+                                f"Replaces Python loop updates with C-level `sum({it_s3})` and Karatsuba-accelerated `math.prod({it_s3})`.",
+                                fn.name if fn else "<module>", _stmts_src([s0, s1, lp3]), _stmts_src(wrapped), kind="constant")))
+                            continue
+
+                # Running prefix sum OR running max/min (`HE/9`)
+                if len(lp3.body) == 2 and "list" not in shadowed_builtins and isinstance(lp3.iter, ast.Name):
+                    cur_nm = out_nm = cur_init_val = None
+                    if isinstance(s1.value, ast.List) and not s1.value.elts:
+                        cur_nm, cur_init_val, out_nm = v0, s0.value, v1
+                    elif isinstance(s0.value, ast.List) and not s0.value.elts:
+                        cur_nm, cur_init_val, out_nm = v1, s1.value, v0
+                    if cur_nm is not None and isinstance(lp3.body[1], ast.Expr) and isinstance(lp3.body[1].value, ast.Call):
+                        ap_c = lp3.body[1].value
+                        if (call_name(ap_c) == ".append" and is_name(ap_c.func.value, out_nm)
+                                and len(ap_c.args) == 1 and is_name(ap_c.args[0], cur_nm)
+                                and cur_nm not in after3):
+                            st_u = lp3.body[0]
+                            # Case 1: `cur = 0; cur += x` -> `list(itertools.accumulate(arr))`
+                            au = _as_acc_update(st_u, expect_acc=cur_nm)
+                            if _is_exact_int_const(cur_init_val, 0) and au[0] == cur_nm and isinstance(au[1], ast.Add) and is_name(au[2], xv):
+                                guard_ac = f"isinstance({it_s3}, (list, tuple))"
+                                fast_ac = (
+                                    f"{out_nm} = list(itertools.accumulate({it_s3})) "
+                                    f"if (not {it_s3} or type({it_s3}[0]) is int) "
+                                    f"else list(itertools.accumulate({it_s3}, initial=0))[1:]"
+                                )
+                                wrapped = [ast.fix_missing_locations(ast.If(
+                                    test=ast.parse(guard_ac, mode="eval").body,
+                                    body=ast.parse(fast_ac).body,
+                                    orelse=[copy.deepcopy(s0), copy.deepcopy(s1), copy.deepcopy(lp3)],
+                                ))]
+                                changes.append(("replace_region", fn.name if fn else None, (stmts, k, 3, wrapped, ["itertools"]), Change(
+                                    "Running-sum loop → `list(itertools.accumulate(...))`",
+                                    f"Computes prefix sums inside CPython's C `itertools.accumulate` iterator while preserving exact `0 + arr[0]` coercion semantics.",
+                                    fn.name if fn else "<module>", _stmts_src([s0, s1, lp3]), _stmts_src(wrapped), kind="constant")))
+                                continue
+                            # Case 2: `running = None; if running is None: running = x else: running = max(running, x)` (`HE/9`)
+                            if (isinstance(cur_init_val, ast.Constant) and cur_init_val.value is None
+                                    and isinstance(st_u, ast.If) and len(st_u.body) == 1 and len(st_u.orelse) == 1):
+                                t_none = st_u.test
+                                if (isinstance(t_none, ast.Compare) and len(t_none.ops) == 1 and isinstance(t_none.ops[0], ast.Is)
+                                        and is_name(t_none.left, cur_nm) and isinstance(t_none.comparators[0], ast.Constant)
+                                        and t_none.comparators[0].value is None
+                                        and isinstance(st_u.body[0], ast.Assign) and len(st_u.body[0].targets) == 1
+                                        and is_name(st_u.body[0].targets[0], cur_nm) and is_name(st_u.body[0].value, xv)
+                                        and isinstance(st_u.orelse[0], ast.Assign) and len(st_u.orelse[0].targets) == 1
+                                        and is_name(st_u.orelse[0].targets[0], cur_nm)
+                                        and isinstance(st_u.orelse[0].value, ast.Call)
+                                        and call_name(st_u.orelse[0].value) in ("max", "min")
+                                        and call_name(st_u.orelse[0].value) not in shadowed_builtins
+                                        and len(st_u.orelse[0].value.args) == 2 and not st_u.orelse[0].value.keywords
+                                        and is_name(st_u.orelse[0].value.args[0], cur_nm)
+                                        and is_name(st_u.orelse[0].value.args[1], xv)):
+                                    fn_mm = call_name(st_u.orelse[0].value)
+                                    guard_rm = f"isinstance({it_s3}, (list, tuple)) and None not in {it_s3}"
+                                    fast_rm = f"{out_nm} = list(itertools.accumulate({it_s3}, {fn_mm}))"
+                                    wrapped = [ast.fix_missing_locations(ast.If(
+                                        test=ast.parse(guard_rm, mode="eval").body,
+                                        body=ast.parse(fast_rm).body,
+                                        orelse=[copy.deepcopy(s0), copy.deepcopy(s1), copy.deepcopy(lp3)],
+                                    ))]
+                                    changes.append(("replace_region", fn.name if fn else None, (stmts, k, 3, wrapped, ["itertools"]), Change(
+                                        f"Rolling `{fn_mm}` loop → `list(itertools.accumulate(..., {fn_mm}))`",
+                                        f"Executes the running `{fn_mm}` scan inside CPython's C `itertools.accumulate` iterator.",
+                                        fn.name if fn else "<module>", _stmts_src([s0, s1, lp3]), _stmts_src(wrapped), kind="constant")))
+                                    continue
+
             for k in range(len(stmts) - 1):
                 init, lp = stmts[k], stmts[k + 1]
                 if in_generated_fallback(init):
                     continue
                 if not (isinstance(init, ast.Assign) and len(init.targets) == 1 and isinstance(init.targets[0], ast.Name) and isinstance(lp, ast.For) and not lp.orelse):
                     continue
+                after_names = _live_after_in_scope(scope, stmts, k + 2)
+                # Matrix transpose loop (`b6_transpose`): `out = []; for c in range(cols): row = []; for r in range(rows): row.append(m[r][c]); out.append(row)`
+                if "zip" not in shadowed_builtins and "list" not in shadowed_builtins:
+                    tr_m = _match_transpose_loop(init, lp, alias, col_alias, after_names)
+                    if tr_m is not None:
+                        out_nm, m_nm, cols_s = tr_m
+                        used = _all_names(tree)
+                        cv = _fresh("_c", used); used.add(cv)
+                        rv = _fresh("_r", used)
+                        guard_tr = (f"isinstance({m_nm}, (list, tuple)) and {m_nm} and isinstance({m_nm}[0], (list, tuple, str)) "
+                                    f"and all(isinstance({rv}, (list, tuple, str)) and len({rv}) == ({cols_s}) for {rv} in {m_nm})")
+                        fast_tr = f"{out_nm} = [list({cv}) for {cv} in zip(*{m_nm})]"
+                        wrapped = [ast.fix_missing_locations(ast.If(
+                            test=ast.parse(guard_tr, mode="eval").body,
+                            body=ast.parse(fast_tr).body,
+                            orelse=[copy.deepcopy(init), copy.deepcopy(lp)],
+                        ))]
+                        changes.append(("replace_region", fn.name if fn else None, (stmts, k, 2, wrapped, []), Change(
+                            "Nested matrix-transpose loops → `[list(c) for c in zip(*m)]`",
+                            f"Replaces O(rows·cols) double-indexed Python `.append(m[r][c])` bytecode with CPython's C `zip(*{m_nm})` column gatherer (preserving ragged-matrix `IndexError` parity via rectangular guard).",
+                            fn.name if fn else "<module>", _stmts_src([init, lp]), _stmts_src(wrapped))))
+                        continue
+
                 acc = init.targets[0].id
                 clauses, inner, bound_vars = _peel_comp_clauses(lp, acc)
                 if not clauses or inner is None:
                     continue
-                after_names = set().union(*(node_names(st) for st in stmts[k + 2:])) if k + 2 < len(stmts) else set()
                 if bound_vars & after_names:
                     continue
                 suffix = "".join(
@@ -2604,6 +3628,41 @@ def t_idioms(tree):
                     cond_s = " and ".join(f"({c})" for c in clauses[0][2]) if len(clauses[0][2]) > 1 else clauses[0][2][0]
                     new = f"{acc} = any({cond_s} for {tgt_s} in {it_s})"
                     title, detail = "Flag loop → `any()`", "`any` short-circuits in C as soon as the condition is met."
+                # 6) integer product loop `p = 1; for x in seq: p *= x` -> `math.prod(...)` (`MBPP/98`, `MBPP/573`)
+                elif (len(clauses) == 1 and not clauses[0][2] and _is_exact_int_const(init.value, 1)
+                      and isinstance(upd_op, ast.Mult) and upd_rhs is not None
+                      and isinstance(clauses[0][0], ast.Name) and is_name(upd_rhs, clauses[0][0].id)
+                      and isinstance(clauses[0][1], (ast.Name, ast.Call))):
+                    it_p = ast.unparse(clauses[0][1])
+                    if isinstance(clauses[0][1], ast.Name):
+                        used = _all_names(tree)
+                        ev = _fresh("_v", used)
+                        guard_pr = f"isinstance({it_p}, (list, tuple, set, frozenset)) and all(isinstance({ev}, (int, bool)) for {ev} in {it_p})"
+                        wrapped_pr = [ast.fix_missing_locations(ast.If(
+                            test=ast.parse(guard_pr, mode="eval").body,
+                            body=ast.parse(f"{acc} = math.prod({it_p})").body,
+                            orelse=[copy.deepcopy(init), copy.deepcopy(lp)],
+                        ))]
+                        changes.append(("replace_region", fn.name if fn else None, (stmts, k, 2, wrapped_pr, ["math"]), Change(
+                            "Product loop → `math.prod()`",
+                            f"`math.prod({it_p})` multiplies integer elements directly in C (using Karatsuba multiplication on large ints).",
+                            fn.name if fn else "<module>", _stmts_src([init, lp]), _stmts_src(wrapped_pr), kind="constant")))
+                        continue
+                    elif isinstance(clauses[0][1], ast.Call) and is_name(clauses[0][1].func, "set") and len(clauses[0][1].args) == 1 and isinstance(clauses[0][1].args[0], ast.Name):
+                        src_nm = clauses[0][1].args[0].id
+                        used = _all_names(tree)
+                        ev = _fresh("_v", used)
+                        guard_pr = f"isinstance({src_nm}, (list, tuple, set, frozenset)) and all(isinstance({ev}, (int, bool)) for {ev} in {src_nm})"
+                        wrapped_pr = [ast.fix_missing_locations(ast.If(
+                            test=ast.parse(guard_pr, mode="eval").body,
+                            body=ast.parse(f"{acc} = math.prod(set({src_nm}))").body,
+                            orelse=[copy.deepcopy(init), copy.deepcopy(lp)],
+                        ))]
+                        changes.append(("replace_region", fn.name if fn else None, (stmts, k, 2, wrapped_pr, ["math"]), Change(
+                            "Unique-element product loop → `math.prod(set(...))`",
+                            f"Multiplies unique integers directly inside CPython's C `math.prod` kernel.",
+                            fn.name if fn else "<module>", _stmts_src([init, lp]), _stmts_src(wrapped_pr), kind="constant")))
+                        continue
                 if new is None:
                     continue
                 new_stmt = ast.parse(new).body[0]
@@ -2613,6 +3672,42 @@ def t_idioms(tree):
                 else:
                     changes.append(("replace_pair", fn.name if fn else None, (stmts, k, new_stmt), Change(
                         title, detail, fn.name if fn else "<module>", _stmts_src([init, lp]), new, kind=ch_kind)))
+
+    # Expression-level idioms:
+    #  - `[x for x in seq]` -> `list(seq)` (`MBPP/565`)
+    #  - `[C for _ in range(k)]` -> `[C] * max(0, k)` for immutable constant `C` and `int` `k`
+    for lc in [n for n in ast.walk(tree) if isinstance(n, ast.ListComp)]:
+        if in_generated_fallback(lc) or len(lc.generators) != 1 or lc.generators[0].ifs or lc.generators[0].is_async:
+            continue
+        par = getattr(lc, "_parent", None)
+        if isinstance(par, ast.IfExp) and par.orelse is lc:
+            continue
+        fn = _enclosing_function(lc)
+        scope_here = fn if fn is not None else tree
+        if "list" in names_written(scope_here):
+            continue
+        g = lc.generators[0]
+        if isinstance(g.target, ast.Name) and isinstance(lc.elt, ast.Name) and lc.elt.id == g.target.id:
+            # Skip `range(...)` where `[i for i in range(...)]` vs `list(range(...))` — both good, `list(seq)` is strictly faster!
+            it_s = ast.unparse(g.iter)
+            new_expr = ast.parse(f"list({it_s})", mode="eval").body
+            changes.append(("replace_expr", fn.name if fn else None, (lc, new_expr, None), Change(
+                f"Identity list comprehension `[x for x in {it_s}]` → `list({it_s})`",
+                "`list(...)` pre-sizes and copies from the iterable directly in C without comprehension frame/bytecode overhead.",
+                fn.name if fn else "<module>", ast.unparse(lc), f"list({it_s})", kind="constant")))
+        elif (isinstance(g.target, ast.Name) and isinstance(lc.elt, ast.Constant)
+              and type(lc.elt.value) in (int, float, str, bytes, bool, type(None))
+              and isinstance(g.iter, ast.Call) and is_name(g.iter.func, "range")
+              and len(g.iter.args) == 1 and not g.iter.keywords and isinstance(g.iter.args[0], ast.Name)):
+            k_nm = g.iter.args[0].id
+            c_src = repr(lc.elt.value)
+            orig_lc_s = ast.unparse(lc)
+            new_s = f"[{c_src}] * ({k_nm} if {k_nm} > 0 else 0) if type({k_nm}) is int else {orig_lc_s}"
+            new_expr = ast.parse(new_s, mode="eval").body
+            changes.append(("replace_expr", fn.name if fn else None, (lc, new_expr, None), Change(
+                f"Constant-fill comprehension `[{c_src} for _ in range({k_nm})]` → list repetition",
+                "`[const] * k` allocates and fills pointer slots via `memcpy`-style C `list_repeat` (~8–12x faster than comprehension bytecode).",
+                fn.name if fn else "<module>", orig_lc_s, f"[{c_src}] * max(0, {k_nm})", kind="constant")))
     return changes
 
 
@@ -3269,23 +4364,49 @@ def _algo_templates():
     return _ALGO_TEMPLATES
 
 
+_ALGO_TEMPLATES_BY_SIG = None
+
+
+def _algo_templates_by_sig():
+    global _ALGO_TEMPLATES_BY_SIG
+    if _ALGO_TEMPLATES_BY_SIG is None:
+        by_sig = {}
+        for tpl in _algo_templates():
+            pat = tpl["pattern"]
+            sig = (len(pat), type(pat[0]), type(pat[1]) if len(pat) > 1 else None)
+            by_sig.setdefault(sig, []).append(tpl)
+        _ALGO_TEMPLATES_BY_SIG = by_sig
+    return _ALGO_TEMPLATES_BY_SIG
+
+
 def t_algo_templates(tree):
     changes = []
+    by_sig = _algo_templates_by_sig()
     scopes = [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
     for scope in scopes:
         fn = scope if isinstance(scope, ast.FunctionDef) else None
+        owned_lists = [
+            lst for _, lst in _iter_owned_stmt_lists(scope)
+            if lst and any(isinstance(st, ast.For) for st in lst)
+        ]
+        if not owned_lists:
+            continue
         alias = len_aliases(scope)
-        for tpl in _algo_templates():
-            pat = tpl["pattern"]
-            L = len(pat)
-            for node in ast.walk(scope):
-                for _, lst in iter_stmt_lists(node):
-                    for st in range(len(lst) - L + 1):
-                        region = lst[st:st + L]
-                        if _enclosing_function(region[0]) is not fn:
-                            continue
+        for lst in owned_lists:
+            n_st = len(lst)
+            for st in range(n_st):
+                t0 = type(lst[st])
+                for L in (1, 2, 3):
+                    if st + L > n_st:
+                        break
+                    t1 = type(lst[st + 1]) if L > 1 else None
+                    cands = by_sig.get((L, t0, t1))
+                    if not cands:
+                        continue
+                    region = lst[st:st + L]
+                    for tpl in cands:
                         b = {}
-                        if not unify(pat, region, b):
+                        if not unify(tpl["pattern"], region, b):
                             continue
                         if not tpl["check"](b, scope, alias, region):
                             continue
@@ -3564,6 +4685,9 @@ def _guard_argsets(tags, n, shapes=None):
     return [make_args(tags, n, 1000 + n + j, shapes) for j in range(4)]
 
 
+_AB_STRAT_CACHE = {}
+
+
 def ab_guard(cur_src, new_src, fn_name, tags, exp_like=False):
     """Fast in-loop regression guard using the same measurement discipline as bench_pair.
 
@@ -3583,6 +4707,17 @@ def ab_guard(cur_src, new_src, fn_name, tags, exp_like=False):
             shapes = shape_map(_gfn, tags, source_tree=_gt)
         except Exception:
             shapes = {}
+        # Align in-beam guard inputs with adversarial worst-case inputs (e.g. palindromes, paired duplicates, reversed lists)
+        strat_key = (fn_name, tuple(tags), exp_like, hash(cur_src))
+        st_cached = _AB_STRAT_CACHE.get(strat_key)
+        if st_cached is None:
+            if len(_AB_STRAT_CACHE) > 256:
+                _AB_STRAT_CACHE.clear()
+            st_cached = choose_adversarial_strategy(fa, tags, exp_like=exp_like, shapes=shapes)
+            _AB_STRAT_CACHE[strat_key] = st_cached
+        else:
+            set_strategy(list=st_cached["list"], secondary=st_cached["secondary"],
+                         primary=st_cached["primary"], str=st_cached["str"])
         n = calibrate_n(fa, tags, exp_like=exp_like, shapes=shapes)
         if n is None:
             return None

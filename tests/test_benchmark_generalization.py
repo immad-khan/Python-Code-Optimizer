@@ -32,6 +32,25 @@ def _exec_fn(src: str, fn_name: str):
     return fn
 
 
+def _assert_same(fn_a, fn_b, *args):
+    import copy
+    a1 = copy.deepcopy(args)
+    a2 = copy.deepcopy(args)
+    try:
+        ra = fn_a(*a1)
+        ea = None
+    except Exception as e:
+        ra, ea = None, type(e)
+    try:
+        rb = fn_b(*a2)
+        eb = None
+    except Exception as e:
+        rb, eb = None, type(e)
+    assert ea == eb, f"Exception mismatch on {args!r}: {ea} vs {eb}"
+    if ea is None:
+        assert engine.strict_equal(ra, rb), f"Return mismatch on {args!r}: {ra!r} vs {rb!r}"
+
+
 def test_a9_pow_loop_float_exactness_and_int_speedup():
     src = """def a9_pow_loop(x, n):
     res = 1
@@ -282,6 +301,208 @@ def test_solution_class_and_zero_arg_stdin_solver():
     print("PASS: test_solution_class_and_zero_arg_stdin_solver")
 
 
+B_SUITE_SOURCE = """
+def b1_min_max(arr):
+    mn = arr[0]
+    mx = arr[0]
+    for x in arr[1:]:
+        if x < mn:
+            mn = x
+        if x > mx:
+            mx = x
+    return mn, mx
+
+def b2_digit_sum(n):
+    total = 0
+    while n > 0:
+        total += n % 10
+        n //= 10
+    return total
+
+def b3_is_palindrome(s):
+    l, r = 0, len(s) - 1
+    while l < r:
+        if s[l] != s[r]:
+            return False
+        l += 1
+        r -= 1
+    return True
+
+def b4_count_freq(words):
+    freq = {}
+    for w in words:
+        if w in freq:
+            freq[w] += 1
+        else:
+            freq[w] = 1
+    return freq
+
+def b5_dedup_order(items):
+    out = []
+    for x in items:
+        if x not in out:
+            out.append(x)
+    return out
+
+def b6_transpose(m):
+    rows = len(m)
+    cols = len(m[0])
+    out = []
+    for c in range(cols):
+        row = []
+        for r in range(rows):
+            row.append(m[r][c])
+        out.append(row)
+    return out
+
+def b7_running_sum(arr):
+    out = []
+    cur = 0
+    for x in arr:
+        cur += x
+        out.append(cur)
+    return out
+
+def b8_equal_pairs(arr):
+    cnt = 0
+    n = len(arr)
+    for i in range(n):
+        for j in range(i + 1, n):
+            if arr[i] == arr[j]:
+                cnt += 1
+    return cnt
+
+def b9_first_unique(s):
+    for i in range(len(s)):
+        if s.count(s[i]) == 1:
+            return i
+    return -1
+
+def b10_divisor_list(n):
+    divs = []
+    for d in range(1, n + 1):
+        if n % d == 0:
+            divs.append(d)
+    return divs
+
+def b11_bubble_sort(arr):
+    a = list(arr)
+    n = len(a)
+    for i in range(n):
+        for j in range(0, n - i - 1):
+            if a[j] > a[j + 1]:
+                a[j], a[j + 1] = a[j + 1], a[j]
+    return a
+
+def b12_range_sum_queries(arr, queries):
+    out = []
+    for l, r in queries:
+        s = 0
+        for i in range(l, r + 1):
+            s += arr[i]
+        out.append(s)
+    return out
+"""
+
+
+def test_b_suite_all_twelve_and_adversarial_parity():
+    import copy
+    res = json.loads(engine.run_pipeline(B_SUITE_SOURCE))
+    assert res["ok"] and res["changed"], res
+    assert res["changed_count"] == 12, (res["changed_count"], [(r["function"], r.get("verdict")) for r in res["report"]])
+    assert res["gate"]["converged"] is True, res["gate"]
+    for row in res["report"]:
+        assert row.get("ratio") is not None and row["ratio"] >= 1.35, row
+        assert "faster" in str(row.get("verdict")), row
+
+    na, nb = {}, {}
+    exec(B_SUITE_SOURCE, na)
+    exec(res["optimized"]["code"], nb)
+
+    def _check_all(fn_name, cases):
+        fa, fb = na[fn_name], nb[fn_name]
+        for args in cases:
+            _assert_same(fa, fb, *copy.deepcopy(args))
+
+    _check_all("b1_min_max", [([],), ([42],), ([3, 1, 4, 1, 5],), ([1, 1.0, True],), ([float("nan"), 1.0],), ([-0.0, 0.0],), ("azby",)])
+    _check_all("b2_digit_sum", [(0,), (-5,), (-123,), (9,), (10**50 + 7,), (True,), (False,), (12.5,)])
+    _check_all("b3_is_palindrome", [("",), ("a",), ("aba",), ("abc",), ([],), ([float("nan")],), ([1, float("nan"), 1],), ([1, 1.0],)])
+    _check_all("b4_count_freq", [([],), (["a", "b", "a"],), ([1, 1.0, True],), ({1: 99, 2: 88},)])
+    _check_all("b5_dedup_order", [([],), ([3, 1, 3, 2, 1],), ([1, 1.0, True],), ([[1], [2], [1]],), ([float("nan"), float("nan"), 1.0],)])
+    _check_all("b6_transpose", [([],), ([[]],), ([[1, 2, 3], [4, 5, 6]],), ([[1, 2], [3]],), ([(1, 2), (3, 4)],)])
+    _check_all("b7_running_sum", [([],), ([5],), ([1, -2, 3, 4],), ([True, False, True],), ([-0.0, 1.0],), ([0.1] * 15,)])
+    _check_all("b8_equal_pairs", [([],), ([1],), ([1, 1, 1, 2, 2],), ([1, 1.0, True],), ([float("nan"), float("nan")],)])
+    _check_all("b9_first_unique", [("",), ("a",), ("aabb",), ("leetcode",), ([1, 2, 1, 3],), ([float("nan"), 1],), ([[1], [1], [2]],)])
+    _check_all("b10_divisor_list", [(0,), (-6,), (1,), (2,), (16,), (36,), (97,)])
+    _check_all("b11_bubble_sort", [([],), ([1],), ([5, 3, 1, 4, 2],), ([1, 1.0, True, 0, False],), ([float("nan"), 1.0, -1.0],), ([-0.0, 0.0],)])
+    _check_all("b12_range_sum_queries", [([1, 2, 3, 4], [(0, 3), (1, 2), (2, 1)]), ([0.1] * 10, [(0, 9)]), ([True, True], [(0, 1)]), ([1, 2], [(0, 5)])])
+    print("PASS: test_b_suite_all_twelve_and_adversarial_parity")
+
+
+def test_modular_pow_palindrome_bracket_substring_and_doc_seeds():
+    src = """
+def mod_pow_loop(n, p):
+    ret = 1
+    for i in range(n):
+        ret = (2 * ret) % p
+    return ret
+
+def mirror_pal(text):
+    for i in range(len(text)):
+        if text[i] != text[len(text) - 1 - i]:
+            return False
+    return True
+
+def angle_brackets(brackets):
+    depth = 0
+    for b in brackets:
+        if b == "<":
+            depth += 1
+        else:
+            depth -= 1
+        if depth < 0:
+            return False
+    return depth == 0
+
+def count_overlapping(string, substring):
+    times = 0
+    for i in range(len(string) - len(substring) + 1):
+        if string[i:i + len(substring)] == substring:
+            times += 1
+    return times
+
+def whole_fraction_prod(x, n):
+    \"\"\"Check if x * n is an integer.
+    whole_fraction_prod("1/5", "5/1") = True
+    whole_fraction_prod("1/6", "2/1") = False
+    whole_fraction_prod("7/10", "10/2") = False
+    \"\"\"
+    a, b = x.split("/")
+    c, d = n.split("/")
+    num = int(a) * int(c)
+    den = int(b) * int(d)
+    if num / den == int(num / den):
+        return True
+    return False
+"""
+    res = json.loads(engine.run_pipeline(src))
+    assert res["ok"] and res["changed_count"] == 5, (res["changed_count"], res["report"])
+    na, nb = {}, {}
+    exec(src, na)
+    exec(res["optimized"]["code"], nb)
+    for n, p in [(0, 1), (0, 0), (3, 5), (100, 101), (-2, 1), (4, 0)]:
+        _assert_same(na["mod_pow_loop"], nb["mod_pow_loop"], n, p)
+    for s in ["", "a", "abba", "abc", [float("nan")], [1, float("nan"), 1]]:
+        _assert_same(na["mirror_pal"], nb["mirror_pal"], s)
+    for br in ["", "<>", "<<>>", "><", "<a", "<a>>"]:
+        _assert_same(na["angle_brackets"], nb["angle_brackets"], br)
+    for s, sub in [("", "a"), ("", ""), ("abc", ""), ("aaaa", "aa"), ("ababa", "aba")]:
+        _assert_same(na["count_overlapping"], nb["count_overlapping"], s, sub)
+    for x, y in [("1/5", "5/1"), ("1/6", "2/1"), ("bad", "1/2")]:
+        _assert_same(na["whole_fraction_prod"], nb["whole_fraction_prod"], x, y)
+    print("PASS: test_modular_pow_palindrome_bracket_substring_and_doc_seeds")
+
+
 if __name__ == "__main__":
     test_a9_pow_loop_float_exactness_and_int_speedup()
     test_nested_ifexp_ast_precedence_mbpp397()
@@ -290,4 +511,6 @@ if __name__ == "__main__":
     test_three_sum_enumerate_pairs_and_nested_set_add()
     test_prime_trial_division_and_half_range_trap()
     test_solution_class_and_zero_arg_stdin_solver()
+    test_b_suite_all_twelve_and_adversarial_parity()
+    test_modular_pow_palindrome_bracket_substring_and_doc_seeds()
     print("\nALL BENCHMARK GENERALIZATION & REGRESSION TESTS PASSED!")

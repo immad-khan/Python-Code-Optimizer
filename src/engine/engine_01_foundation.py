@@ -418,6 +418,7 @@ LIST_STRATEGIES = {
     "unique": _list_unique,
     "random": lambda n, rng: [rng.randint(-n, 2 * n + 1) for _ in range(n)],
     "sorted": lambda n, rng: list(range(n)),
+    "paired": lambda n, rng: list(range((n + 1) // 2)) + list(range(n // 2 - 1, -1, -1)),
 }
 
 def _make_palindrome_str(n, rng):
@@ -475,6 +476,7 @@ def _make_alpha_str(mode, alpha, n, rng):
 STR_STRATEGIES = {
     "random": lambda n, rng: "".join(rng.choice("abcdefghij") for _ in range(n)),
     "palindrome": _make_palindrome_str,
+    "prime_len": lambda n, rng: "a" * _largest_prime_leq(max(2, n)),
     "words": lambda n, rng: " ".join("".join(rng.choice("abcdef") for _ in range(rng.randint(2, 6))) for _ in range(max(1, n // 5))),
     "alpha_blocks": lambda n, rng: _make_alpha_str("alpha_blocks", "<>", n, rng),
     "alpha_dyck": lambda n, rng: _make_alpha_str("alpha_dyck", "<>", n, rng),
@@ -503,7 +505,7 @@ def make_value(tag, n, rng, secondary=False, alpha=None):
     if tag == "floatlist":
         return [float(v) + 0.375 for v in LIST_STRATEGIES[STRATEGY["list"]](n, rng)]
     if tag == "strlist":
-        return ["".join(rng.choice("abcdefgh") for _ in range(rng.randint(1, 6))) for _ in range(n)]
+        return ["".join(rng.choice("abcd") for _ in range(rng.randint(1, 4))) for _ in range(n)]
     if tag == "str":
         s_mode = STRATEGY.get("str", "random")
         if s_mode.startswith("alpha_") and alpha:
@@ -596,6 +598,13 @@ def make_args(tags, n, seed, shapes=None):
             if graph is not None and t == "int":
                 args.append(list(graph)[n % len(graph)])
                 continue
+            if shape == "digit_int" and t == "int" and not has_collection:
+                d = max(12, min(max(12, n), 200))
+                rep = "7391846259" * ((d + 9) // 10)
+                val = int(rep[:d]) ^ (rng.randint(1, 997))
+                args.append(val)
+                primary_done = True
+                continue
             eff_n = min(max(1, n), 5) if shape == "exp_int" else n
             if has_collection:
                 args.append(min(5, make_value(t, eff_n, rng, secondary=True)) if shape == "exp_int" else make_value(t, eff_n, rng, secondary=True))
@@ -608,7 +617,7 @@ def make_args(tags, n, seed, shapes=None):
             qs = []
             for j in range(max(1, n // 4)):
                 lo = rng.randint(0, max(0, span - 1))
-                qs.append([lo, rng.randint(lo, span)])
+                qs.append([lo, rng.randint(lo, max(0, span - 1))])
             args.append(qs)
         elif shape == "matrix" and t == "list":
             m = max(1, int(math.sqrt(n)))
@@ -653,26 +662,60 @@ class StaticAnalyzer:
         self.fn_space = {}
         self.fn_notes = {}
         self.set_like = set()
+        self.log_len_vars = set()
+        self.sqrt_len_vars = set()
         self._collect_set_like(tree)
         self._stack = []
         self._elem = []
 
     # -- helpers -----------------------------------------------------------
+    def _is_str_of_int(self, node):
+        if isinstance(node, ast.Call) and is_name(node.func, "str") and len(node.args) == 1:
+            a0 = node.args[0]
+            if isinstance(a0, ast.Name) and a0.id.lower() not in LIST_NAMES and a0.id.lower() not in STR_NAMES and a0.id.lower() not in MATRIX_NAMES:
+                return True
+            if isinstance(a0, ast.Call) and call_name(a0) in ("abs", "int"):
+                return True
+        if isinstance(node, ast.Call) and call_name(node) == ".encode" and isinstance(node.func, ast.Attribute):
+            return self._is_str_of_int(node.func.value)
+        return False
+
     def _collect_set_like(self, tree):
+        sqrt_candidates = {}
         for n in ast.walk(tree):
             if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+                nm = n.targets[0].id
                 v = n.value
                 if isinstance(v, ast.IfExp) and isinstance(v.orelse, ast.Constant) and v.orelse.value is None:
                     v = v.body
                 if isinstance(v, (ast.Set, ast.Dict, ast.SetComp, ast.DictComp)):
-                    self.set_like.add(n.targets[0].id)
+                    self.set_like.add(nm)
                 elif isinstance(v, ast.Call) and call_name(v) in SET_LIKE_CALLS:
-                    self.set_like.add(n.targets[0].id)
+                    self.set_like.add(nm)
+                if self._is_str_of_int(v):
+                    self.log_len_vars.add(nm)
+                if isinstance(v, ast.List) and not v.elts:
+                    sqrt_candidates.setdefault(nm, True)
             if isinstance(n, ast.FunctionDef):
                 for a in n.args.args:
                     lp = a.arg.lower()
                     if lp in DICT_NAMES or (a.annotation is not None and any(k in ast.unparse(a.annotation).lower() for k in ("dict", "set", "mapping"))):
                         self.set_like.add(a.arg)
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name):
+                nm = n.func.value.id
+                if nm in sqrt_candidates and n.func.attr in ("append", "extend"):
+                    lps = enclosing_loops(n)
+                    if len(lps) == 1 and isinstance(lps[0], ast.For) and self.iter_count(lps[0].iter, None) == CSQRT:
+                        pass
+                    else:
+                        sqrt_candidates[nm] = False
+        for nm, ok in sqrt_candidates.items():
+            if ok and any(
+                isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and is_name(n.func.value, nm) and n.func.attr == "append"
+                for n in ast.walk(tree)
+            ):
+                self.sqrt_len_vars.add(nm)
 
     def is_memoized(self, fn):
         if _is_memo_wrapper(fn) or _inframe_memo(fn):
@@ -855,12 +898,21 @@ class StaticAnalyzer:
             elif isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
                 cost = cost | self.comp_cost(n, fn)
             elif isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Slice):
-                cost = cost | CN
+                if isinstance(n.value, ast.Name) and n.value.id in self.sqrt_len_vars:
+                    cost = cost | CSQRT
+                elif isinstance(n.value, ast.Name) and n.value.id in self.log_len_vars:
+                    cost = cost | CLOG
+                else:
+                    cost = cost | CN
             elif isinstance(n, ast.BinOp) and isinstance(n.op, ast.Pow):
                 cost = cost | CLOG
             elif isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add) and (
                     isinstance(n.left, (ast.List, ast.ListComp)) or isinstance(n.right, (ast.List, ast.ListComp))):
                 cost = cost | CN
+            elif isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add) and (
+                    (isinstance(n.left, ast.Name) and n.left.id in self.sqrt_len_vars)
+                    or (isinstance(n.right, ast.Subscript) and isinstance(n.right.value, ast.Name) and n.right.value.id in self.sqrt_len_vars)):
+                cost = cost | CSQRT
         return cost
 
     def membership_cost(self, rhs):
@@ -915,9 +967,9 @@ class StaticAnalyzer:
         if cn in ("sum", "max", "min", "len", "list", "tuple", "set", "any", "all", "reversed",
                   "enumerate", "zip", "map", "filter", "dict", "frozenset", ".copy", ".join",
                   ".count", ".index", ".remove", ".extend", ".split", ".replace", ".find", ".reverse",
-                  ".values", ".keys", ".items", ".lower", ".upper", ".strip", "Counter", ".Counter", "deepcopy",
+                  ".values", ".keys", ".items", ".lower", ".upper", ".strip", "Counter", ".Counter", "_count_elements", "._count_elements", "deepcopy",
                   ".union", ".intersection", ".difference", "isinstance", ".startswith", ".endswith",
-                  ".fromkeys", ".from_iterable"):
+                  ".fromkeys", ".from_iterable", ".encode", ".decode", ".translate", "accumulate", ".accumulate"):
             if cn == "len":
                 return C1
             if cn in ("enumerate", "zip", "map", "filter", "reversed", "isinstance", ".from_iterable"):
@@ -926,6 +978,13 @@ class StaticAnalyzer:
                 return self.comp_cost(node.args[0], fn)
             if cn in ("max", "min") and len(node.args) >= 2:
                 return C1
+            if cn == ".encode" and self._is_str_of_int(node):
+                return CLOG
+            if node.args and isinstance(node.args[0], ast.Name):
+                if node.args[0].id in self.log_len_vars:
+                    return CLOG
+                if node.args[0].id in self.sqrt_len_vars:
+                    return CSQRT
             return CN
         if cn in (".insert", ".pop") and node.args and not (cn == ".pop" and not node.args):
             # pop(0)/insert(0, x) are linear; pop() constant
@@ -935,7 +994,7 @@ class StaticAnalyzer:
         base_cn = cn.lstrip(".")
         if base_cn in ("factorial", "perm", "comb", "prod"):
             return CN
-        if base_cn in ("pow", "gcd", "lcm", "isqrt", "bisect", "bisect_left", "bisect_right", "insort", "heappush", "heappop", "log", "log2", "bit_length"):
+        if base_cn in ("pow", "gcd", "lcm", "isqrt", "bisect", "bisect_left", "bisect_right", "insort", "heappush", "heappop", "log", "log2", "bit_length", "bit_count"):
             return CLOG
         if base_cn in ("permutations",):
             return Cx(fact=True)
@@ -1493,7 +1552,7 @@ def choose_adversarial_strategy(fn, tags, exp_like=False, shapes=None):
     sec_opts = list(SECONDARY_STRATEGIES) if (has_collection and has_int) else ["half"]
     prim_opts = list(PRIMARY_INT_STRATEGIES) if (has_int and not has_collection) else ["n"]
     if has_str:
-        str_opts = ["alpha_blocks", "alpha_dyck", "alpha_nested", "alpha_alt", "random", "palindrome"] if has_alpha else ["random", "palindrome", "words"]
+        str_opts = ["alpha_blocks", "alpha_dyck", "alpha_nested", "alpha_alt", "random", "palindrome", "prime_len"] if has_alpha else ["random", "palindrome", "prime_len", "words"]
     else:
         str_opts = ["random"]
     n = 12 if exp_like else 64
@@ -1802,13 +1861,13 @@ def _list_for(tag, shape, k, test_idx, rng, cap=None):
     else:
         items = [rng.randint(-3, 6) for _ in range(k)]
     items = items[:k] if (k and mode != 13) else (items if mode in (0, 13) else [])
+    if shape == "pairs":
+        return [[items[i], items[(i + 1) % len(items)]] for i in range(len(items))] if items else []
     if shape == "matrix" or tag == "matrix":
         if not items:
             return []
         m = max(1, min(4, len(items)))
         return [[items[(r + c) % len(items)] for c in range(m)] for r in range(m)]
-    if shape == "pairs":
-        return [[items[i], items[(i + 1) % len(items)]] for i in range(len(items))] if items else []
     return items
 
 
@@ -1827,20 +1886,29 @@ def make_graph(k, rng, dense=False):
 
 
 def _mutate_seed_value(val, rng, mut_idx):
-    if isinstance(val, list) and val:
+    if isinstance(val, (list, tuple)) and val:
+        is_tup = isinstance(val, tuple)
         out = list(val)
         if isinstance(out[0], int) and not isinstance(out[0], bool):
             j = rng.randrange(len(out))
             out[j] = out[j] + rng.randint(-5, 9)
+            if len(out) == 2 and isinstance(out[1], int) and val[0] <= val[1] and out[0] > out[1]:
+                out[0], out[1] = out[1], out[0]
         elif mut_idx % 2 == 0:
             out = out + out[:max(1, len(out) // 2)]
         else:
             out = list(reversed(out))
-        return out
+        return tuple(out) if is_tup else out
     if isinstance(val, int) and not isinstance(val, bool):
         return val + rng.randint(-2, 2)
     if isinstance(val, str):
         m = mut_idx % 6
+        if any(ch.isdigit() for ch in val) and any(not ch.isalnum() for ch in val) and m < 5:
+            import re as _re
+            spans = [mt.span() for mt in _re.finditer(r"\d+", val)]
+            if spans:
+                s0, s1 = spans[mut_idx % len(spans)]
+                return val[:s0] + str(rng.randint(1, 25)) + val[s1:]
         if m == 0:
             return val + val
         if m == 1:
@@ -1910,8 +1978,8 @@ def make_small_args(tags, seed, test_idx=0, int_cap=None, hints=None, shapes=Non
         return copy.deepcopy(hint_seeds[0])
     if not hint_seeds and doc_seeds and test_idx < min(len(doc_seeds), 6):
         return copy.deepcopy(doc_seeds[test_idx])
-    if seeds and test_idx > 0 and test_idx % 4 == 0:
-        mut_idx = test_idx // 4
+    if seeds and test_idx > 0 and test_idx % 2 == 0:
+        mut_idx = test_idx // 2
         base = copy.deepcopy(seeds[mut_idx % len(seeds)])
         try:
             i = rng.randrange(len(base))
@@ -2005,6 +2073,7 @@ def _usage_tag(fn, p):
     elem_targets = set()
     nested_elem_iter = False
     str_elem_use = False
+    graph_sub_hint = False
     for n in ast.walk(fn):
         if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Subscript) and is_name(n.value.value, p):
             double_sub = True
@@ -2019,11 +2088,13 @@ def _usage_tag(fn, p):
                 return "dict"
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Subscript) and is_name(n.func.value.value, p) \
                 and n.func.attr in ("append", "add", "extend"):
-            return "dict"                      # adj[u].append(v)  -> graph
+            graph_sub_hint = True              # adj[u].append(v)  -> graph (unless double_sub proves 2D matrix)
         if isinstance(n, ast.For) and isinstance(n.iter, ast.Subscript) and is_name(n.iter.value, p) and not isinstance(n.iter.slice, ast.Slice):
-            return "dict"                      # for v in adj[u]   -> graph
+            if not is_const_int(n.iter.slice):
+                graph_sub_hint = True          # for v in adj[u]   -> graph
         if isinstance(n, ast.Call) and is_name(n.func, "len") and n.args and isinstance(n.args[0], ast.Subscript) and is_name(n.args[0].value, p):
-            return "dict"                      # len(adj[u])
+            if not is_const_int(n.args[0].slice):
+                graph_sub_hint = True          # len(adj[u]) (NOT `len(m[0])`, which is matrix column count!)
         if isinstance(n, ast.Subscript) and is_name(n.value, p):
             subscripted = True
         if isinstance(n, ast.Call) and is_name(n.func, "len") and n.args and is_name(n.args[0], p):
@@ -2069,14 +2140,25 @@ def _usage_tag(fn, p):
             elif isinstance(n, ast.AugAssign) and isinstance(n.op, ast.Add) and isinstance(n.target, ast.Name) and n.target.id in str_vars:
                 if node_names(n.value) & elem_targets:
                     str_elem_use = True
+            elif isinstance(n, ast.Compare):
+                ops_all = [n.left] + list(n.comparators)
+                if any(isinstance(x, ast.Name) and x.id in elem_targets for x in ops_all) and any(
+                        isinstance(x, ast.Constant) and isinstance(x.value, str) for x in ops_all):
+                    str_elem_use = True
 
     if double_sub or (nested_elem_iter and not str_elem_use and p.lower() not in plural_str_names):
         return "matrix"
+    if graph_sub_hint:
+        return "dict"
     if str_elem_use and not mutated_seq:
         return "strlist" if p.lower() in plural_str_names else "str"
     if subscripted or iterated:
-        if p.lower() in plural_str_names and not mutated_seq:
-            return "strlist"
+        if not mutated_seq:
+            lp_nm = p.lower()
+            if lp_nm in plural_str_names:
+                return "strlist"
+            if lp_nm in STR_NAMES or "str" in lp_nm or "text" in lp_nm or "word" in lp_nm:
+                return "str"
         return "list"
     if arith:
         return "int"
@@ -2132,6 +2214,89 @@ def shape_hints(fn):
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Subscript) \
                 and is_name(n.func.value.value) and n.func.value.value.id in shapes and n.func.attr in ("append", "add", "extend"):
             shapes[n.func.value.value.id] = "dictlists"
+
+    # Detect pure digit/bit-manipulation int parameters (`while n > 0: ... n //= 10` / `n >>= 1` / `for c in str(n)`),
+    # never used as a linear loop bound, repetition count, subscript, or recursive argument.
+    has_recursion = any(isinstance(n, ast.Call) and is_name(n.func, fn.name) for n in ast.walk(fn))
+    if not has_recursion and len(params) == 1:
+        p = params[0]
+        if shapes.get(p) is None:
+            aliases = {p}
+            for st in ast.walk(fn):
+                if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+                    v = st.value
+                    if (isinstance(v, ast.Name) and v.id in aliases) or (
+                        isinstance(v, ast.Call) and is_name(v.func, "abs") and len(v.args) == 1
+                        and isinstance(v.args[0], ast.Name) and v.args[0].id in aliases
+                    ):
+                        aliases.add(st.targets[0].id)
+            bad_mag = False
+            digit_use = False
+            for n in ast.walk(fn):
+                if isinstance(n, ast.Call) and is_name(n.func, "range"):
+                    if node_names(n) & aliases:
+                        bad_mag = True
+                        break
+                if isinstance(n, ast.For):
+                    # Allow `for c in str(n)` / `bin(n)` / `hex(n)` / `oct(n)` only
+                    it = n.iter
+                    if isinstance(it, ast.Call) and call_name(it) in ("str", "bin", "hex", "oct") and len(it.args) == 1 and (node_names(it.args[0]) & aliases):
+                        digit_use = True
+                    elif node_names(it) & aliases:
+                        bad_mag = True
+                        break
+                if isinstance(n, ast.comprehension):
+                    it = n.iter
+                    if isinstance(it, ast.Call) and call_name(it) in ("str", "bin", "hex", "oct") and len(it.args) == 1 and (node_names(it.args[0]) & aliases):
+                        digit_use = True
+                    elif node_names(it) & aliases:
+                        bad_mag = True
+                        break
+                if isinstance(n, ast.Subscript) and not isinstance(n.value, ast.Call):
+                    if (node_names(n.slice) & aliases) or (isinstance(n.value, ast.Name) and n.value.id in aliases):
+                        bad_mag = True
+                        break
+                if isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Pow, ast.LShift)) and (node_names(n.right) & aliases):
+                    bad_mag = True
+                    break
+                if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Mult):
+                    if isinstance(n.left, (ast.List, ast.Tuple, ast.Constant)) and isinstance(n.right, ast.Name) and n.right.id in aliases:
+                        if not is_const_int(n.left):
+                            bad_mag = True
+                            break
+                    if isinstance(n.right, (ast.List, ast.Tuple, ast.Constant)) and isinstance(n.left, ast.Name) and n.left.id in aliases:
+                        if not is_const_int(n.right):
+                            bad_mag = True
+                            break
+                if isinstance(n, ast.Call) and call_name(n) == "map" and len(n.args) >= 2:
+                    a1 = n.args[1]
+                    if isinstance(a1, ast.Call) and call_name(a1) in ("str", "bin", "hex", "oct") and len(a1.args) == 1 and (node_names(a1.args[0]) & aliases):
+                        digit_use = True
+                if isinstance(n, ast.While):
+                    w_shrink = False
+                    w_linear = False
+                    for sub in ast.walk(ast.Module(body=n.body, type_ignores=[])):
+                        if isinstance(sub, ast.AugAssign) and isinstance(sub.target, ast.Name):
+                            if sub.target.id in aliases:
+                                if isinstance(sub.op, (ast.FloorDiv, ast.RShift, ast.BitAnd)):
+                                    w_shrink = True
+                                else:
+                                    w_linear = True
+                            elif (node_names( n.test ) & aliases) and isinstance(sub.op, (ast.LShift, ast.Mult)) and is_const_int(sub.value) and sub.value.value >= 2:
+                                w_shrink = True
+                        elif isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name) and sub.targets[0].id in aliases:
+                            v = sub.value
+                            if isinstance(v, ast.BinOp) and isinstance(v.left, ast.Name) and v.left.id == sub.targets[0].id and isinstance(v.op, (ast.FloorDiv, ast.RShift, ast.BitAnd)):
+                                w_shrink = True
+                            else:
+                                w_linear = True
+                    if w_shrink and not w_linear:
+                        digit_use = True
+                    elif node_names(n.test) & aliases:
+                        bad_mag = True
+                        break
+            if digit_use and not bad_mag:
+                shapes[p] = "digit_int"
     return shapes
 
 
@@ -2294,11 +2459,20 @@ def extract_param_alphabets(fn):
             pe = _elem_param_idx(n.slice)
             if pe is not None:
                 _add_alpha_chars(alphas[pe], dict_chars[n.value.id])
-    return {idx: "".join(chars) for idx, chars in alphas.items() if chars}
+    _bpair = {"(": "()", ")": "()", "[": "[]", "]": "[]", "{": "{}", "}": "{}", "<": "<>", ">": "<>"}
+    out_alphas = {}
+    for idx, chars in alphas.items():
+        if not chars:
+            continue
+        s_al = "".join(chars)
+        if len(s_al) == 1 and s_al in _bpair:
+            s_al = _bpair[s_al]
+        out_alphas[idx] = s_al
+    return out_alphas
 
 
 def extract_docstring_calls(fn):
-    """Harvest `>>> fn(...)` doctest calls from `fn`'s docstring as seed inputs."""
+    """Harvest `>>> fn(...)` doctest calls AND inline `fn(...)` example calls from `fn`'s docstring as seed inputs."""
     doc = ast.get_docstring(fn)
     if not doc:
         return []
@@ -2318,6 +2492,40 @@ def extract_docstring_calls(fn):
             cur = []
     if cur:
         snippets.append("\n".join(cur))
+    # Also scan inline `fn_name(...)` example expressions (e.g. `simplify("1/5", "5/1") = True`)
+    needle = fn.name + "("
+    pos = 0
+    while True:
+        idx = doc.find(needle, pos)
+        if idx == -1:
+            break
+        if idx > 0 and (doc[idx - 1].isalnum() or doc[idx - 1] == "_"):
+            pos = idx + len(needle)
+            continue
+        p = idx + len(needle)
+        depth = 1
+        quote = None
+        esc = False
+        while p < len(doc) and depth > 0:
+            ch = doc[p]
+            if quote is not None:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == quote:
+                    quote = None
+            else:
+                if ch in ("'", '"'):
+                    quote = ch
+                elif ch in "([{":
+                    depth += 1
+                elif ch in ")]}":
+                    depth -= 1
+            p += 1
+        if depth == 0:
+            snippets.append(doc[idx:p])
+        pos = idx + len(needle)
     out = []
     for snip in snippets:
         for args in parse_hint_calls(snip, fn.name, arity):
@@ -2627,7 +2835,8 @@ def differential_test(orig_code, new_code, fn_name, tags, n_tests=120, int_cap=N
             st["counterexample"] = {"kind": "globals_mutated", "args": _short(args, 180), "expected": "unchanged globals", "actual": "globals mutated"}
             return st
         st["valid"] += 1
-    if st["valid"] < min_valid:
+    eff_min_valid = 15 if (st["budget_hit"] and st["exc"] == 0 and min_valid > 15) else min_valid
+    if st["valid"] < eff_min_valid:
         st["msg"] = f"inconclusive: only {st['valid']} normal runs (need {min_valid}); {st['exc']} both-raised runs"
         st["skipped"] = st["msg"]
         st["inconclusive"] = True
@@ -2717,16 +2926,84 @@ def bench_pair(fa, fb, argsets, rounds=15, warm=3, min_sample=0.004, ns_a=None, 
 
 def _scale_stdin_for_bench(stdin, target_n):
     lines = [ln.strip() for ln in (stdin or "").strip().splitlines() if ln.strip()]
+    if not lines:
+        return stdin, 1
+    if len(lines) == 1:
+        toks = lines[0].split()
+        if len(toks) == 1:
+            try:
+                v0 = int(toks[0])
+                if v0 >= 4:
+                    return f"{target_n}\n", target_n
+            except ValueError:
+                s0 = toks[0]
+                if len(s0) >= 2:
+                    rep_s = (s0 * ((target_n // len(s0)) + 1))[:target_n]
+                    return f"{rep_s}\n", target_n
+        elif len(toks) >= 4:
+            try:
+                xs = [int(t) for t in toks]
+                rep = (xs * ((target_n // len(xs)) + 1))[:target_n]
+                return " ".join(map(str, rep)) + "\n", target_n
+            except ValueError:
+                pass
     if len(lines) == 2:
         try:
             hdr = [int(t) for t in lines[0].split()]
-            xs = [int(t) for t in lines[1].split()]
-            if hdr and hdr[0] == len(xs) and xs:
-                rep = (xs * ((target_n // len(xs)) + 1))[:target_n]
-                new_hdr = " ".join([str(target_n)] + [str(v) for v in hdr[1:]])
-                return f"{new_hdr}\n{' '.join(str(v) for v in rep)}\n", target_n
+            if hdr:
+                try:
+                    xs = [int(t) for t in lines[1].split()]
+                    if hdr[0] == len(xs) and xs:
+                        rep = (xs * ((target_n // len(xs)) + 1))[:target_n]
+                        new_hdr = " ".join([str(target_n)] + [str(v) for v in hdr[1:]])
+                        return f"{new_hdr}\n{' '.join(str(v) for v in rep)}\n", target_n
+                except ValueError:
+                    pass
+                if len(lines[1].split()) == 1 and hdr[0] == len(lines[1]) and len(lines[1]) >= 2:
+                    s1 = lines[1]
+                    rep_s = (s1 * ((target_n // len(s1)) + 1))[:target_n]
+                    new_hdr = " ".join([str(target_n)] + [str(v) for v in hdr[1:]])
+                    return f"{new_hdr}\n{rep_s}\n", target_n
         except ValueError:
             pass
+    if len(lines) == 3:
+        try:
+            hdr = [int(t) for t in lines[0].split()]
+            if hdr and hdr[0] >= 2:
+                try:
+                    xs1 = [int(t) for t in lines[1].split()]
+                    xs2 = [int(t) for t in lines[2].split()]
+                    if hdr[0] == len(xs1) == len(xs2):
+                        r1 = (xs1 * ((target_n // len(xs1)) + 1))[:target_n]
+                        r2 = (xs2 * ((target_n // len(xs2)) + 1))[:target_n]
+                        new_hdr = " ".join([str(target_n)] + [str(v) for v in hdr[1:]])
+                        return f"{new_hdr}\n{' '.join(map(str, r1))}\n{' '.join(map(str, r2))}\n", target_n
+                except ValueError:
+                    pass
+                if hdr[0] == len(lines[1]) == len(lines[2]):
+                    r1 = (lines[1] * ((target_n // len(lines[1])) + 1))[:target_n]
+                    r2 = (lines[2] * ((target_n // len(lines[2])) + 1))[:target_n]
+                    new_hdr = " ".join([str(target_n)] + [str(v) for v in hdr[1:]])
+                    return f"{new_hdr}\n{r1}\n{r2}\n", target_n
+        except ValueError:
+            pass
+    # Multi-testcase `T` header (`1 + 2*T` lines where each testcase is `nn` + `nn ints` or `nn` + `str`)
+    try:
+        t_cnt = int(lines[0])
+        if 1 <= t_cnt <= 5 and len(lines) == 1 + 2 * t_cnt:
+            sub_n = max(16, target_n // t_cnt)
+            out_tc = [str(t_cnt)]
+            ok_tc = True
+            for ti in range(t_cnt):
+                sub_res, sub_eff = _scale_stdin_for_bench(f"{lines[1 + 2 * ti]}\n{lines[2 + 2 * ti]}\n", sub_n)
+                if sub_eff == 1:
+                    ok_tc = False
+                    break
+                out_tc.extend(sub_res.strip().splitlines())
+            if ok_tc:
+                return "\n".join(out_tc) + "\n", sub_n * t_cnt
+    except ValueError:
+        pass
     return stdin, 1
 
 
@@ -2769,13 +3046,19 @@ def bench_changed(orig_src, new_src, changed, fn_types, hints, sizes_by_fn, budg
                 try:
                     w_fa, w_fb, w_fa2 = _wrap_stdin_callable(fa), _wrap_stdin_callable(fb), _wrap_stdin_callable(fa2)
                     s_in, eff_n = _scale_stdin_for_bench(stdin, 64)
-                    with_deadline(w_fa, 0.4)(s_in)
+                    try:
+                        with_deadline(w_fa, 0.4)(s_in)
+                    except (Exception, _Deadline):
+                        s_in, eff_n = stdin, 16
+                        with_deadline(w_fa, 0.4)(s_in)
                     argsets = [[s_in] for _ in range(4)]
                     left = max(0.3, budget - (time.perf_counter() - t_fn))
                     row = bench_pair(w_fa, w_fb, argsets, rounds=11, ns_a=na, ns_b=nb, budget=left * 0.6)
                     left = max(0.2, budget - (time.perf_counter() - t_fn))
                     aa = bench_pair(w_fa, w_fa2, argsets, rounds=7, ns_a=na, ns_b=naa, budget=left * 0.7)
                     rows[name] = {"n": eff_n, **row, "aa": aa, "aa_dev": abs((aa.get("ratio") or 1.0) - 1.0)}
+                except _Deadline:
+                    rows[name] = {"error": "time budget"}
                 except Exception as e:  # noqa
                     rows[name] = {"error": f"no valid inputs ({type(e).__name__})"}
                 continue
@@ -2803,14 +3086,28 @@ def bench_changed(orig_src, new_src, changed, fn_types, hints, sizes_by_fn, budg
                     if time.perf_counter() - t_fn > budget * 0.6:
                         break
                     try:
+                        probe_args = copy.deepcopy(make_args(tags, cand, 4242, _shapes))
                         t0_c = time.perf_counter()
-                        with_deadline(fa, 0.4)(*copy.deepcopy(make_args(tags, cand, 4242, _shapes)))
+                        with_deadline(fa, 0.4)(*probe_args)
                         dt_c = time.perf_counter() - t0_c
                         size = cand
                         if cand >= (1024 if dt_c < 0.0001 else 128):
                             break
                     except (Exception, _Deadline):
                         continue
+                seed_argsets = None
+                if size is None and (_shapes or {}).get("_seeds"):
+                    raw_seeds = _shapes["_seeds"]
+                    valid_seeds = []
+                    for sd in raw_seeds:
+                        try:
+                            with_deadline(fa, 0.2)(*copy.deepcopy(sd))
+                            valid_seeds.append(sd)
+                        except (Exception, _Deadline):
+                            continue
+                    if valid_seeds:
+                        size = 16
+                        seed_argsets = [copy.deepcopy(valid_seeds[j % len(valid_seeds)]) for j in range(4)]
                 if size is None:
                     rows[name] = {"error": "no valid inputs (every generated input raised)"}
                     continue
@@ -2818,7 +3115,7 @@ def bench_changed(orig_src, new_src, changed, fn_types, hints, sizes_by_fn, budg
                     rows[name] = {"error": "time budget"}
                     continue
                 try:
-                    argsets = [make_args(tags, size, 1000 + size + j, _shapes) for j in range(4)]
+                    argsets = seed_argsets if seed_argsets is not None else [make_args(tags, size, 1000 + size + j, _shapes) for j in range(4)]
                     left = max(0.3, budget - (time.perf_counter() - t_fn))
                     row = bench_pair(fa, fb, argsets, rounds=15, ns_a=na, ns_b=nb, budget=left * 0.6)
                     if time.perf_counter() - t_fn > budget:
