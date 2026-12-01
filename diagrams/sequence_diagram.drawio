@@ -29,7 +29,7 @@
         <mxCell id="lf_opt" value="&lt;b&gt;engine_04:&lt;br&gt;optimize() &amp;amp; COST_MODEL&lt;/b&gt;" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#DAE8FC;strokeColor=#6C8EBF;fontColor=#000000;fontSize=11.5;" vertex="1" parent="1">
           <mxGeometry x="1070" y="75" width="175" height="42" as="geometry" />
         </mxCell>
-        <mxCell id="lf_ver" value="&lt;b&gt;engine_02:&lt;br&gt;differential_test &amp;amp; ab_guard&lt;/b&gt;" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#DAE8FC;strokeColor=#6C8EBF;fontColor=#000000;fontSize=11.5;" vertex="1" parent="1">
+        <mxCell id="lf_ver" value="&lt;b&gt;engine_01 / 02:&lt;br&gt;differential_test, stdin &amp;amp; ab_guard&lt;/b&gt;" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#DAE8FC;strokeColor=#6C8EBF;fontColor=#000000;fontSize=11.5;" vertex="1" parent="1">
           <mxGeometry x="1320" y="75" width="190" height="42" as="geometry" />
         </mxCell>
 
@@ -96,19 +96,19 @@
             <mxPoint x="705" y="235" as="targetPoint" />
           </mxGeometry>
         </mxCell>
-        <mxCell id="m4" value="4. StaticAnalyzer(tree).analyze()" style="endArrow=block;endFill=1;html=1;strokeColor=#000000;fontSize=11;" edge="1" parent="1">
+        <mxCell id="m4" value="4. StaticAnalyzer(tree).analyze() &amp; infer_param_types(_effective_fn_args)" style="endArrow=block;endFill=1;html=1;strokeColor=#000000;fontSize=11;" edge="1" parent="1">
           <mxGeometry relative="1" as="geometry">
             <mxPoint x="705" y="270" as="sourcePoint" />
             <mxPoint x="925" y="270" as="targetPoint" />
           </mxGeometry>
         </mxCell>
-        <mxCell id="m5" value="5. static result {functions, overall_rank, space}" style="endArrow=open;endFill=0;dashed=1;html=1;strokeColor=#000000;fontSize=11;" edge="1" parent="1">
+        <mxCell id="m5" value="5. static result {functions, overall_rank, exp_int &amp; floatlist shapes}" style="endArrow=open;endFill=0;dashed=1;html=1;strokeColor=#000000;fontSize=11;" edge="1" parent="1">
           <mxGeometry relative="1" as="geometry">
             <mxPoint x="925" y="305" as="sourcePoint" />
             <mxPoint x="705" y="305" as="targetPoint" />
           </mxGeometry>
         </mxCell>
-        <mxCell id="m6" value="6. choose_adversarial_strategy() &amp; growth_benchmark(orig)" style="endArrow=block;endFill=1;html=1;strokeColor=#000000;fontSize=11;" edge="1" parent="1">
+        <mxCell id="m6" value="6. _resolve_fn_callable(), choose_adversarial_strategy() &amp; growth_benchmark()" style="endArrow=block;endFill=1;html=1;strokeColor=#000000;fontSize=11;" edge="1" parent="1">
           <mxGeometry relative="1" as="geometry">
             <mxPoint x="705" y="345" as="sourcePoint" />
             <mxPoint x="1415" y="345" as="targetPoint" />
@@ -135,7 +135,7 @@
           <mxGeometry x="900" y="447" width="320" height="20" as="geometry" />
         </mxCell>
 
-        <mxCell id="m9" value="9. _run_finder(rule) &amp; COST_MODEL.score_trees(before, after)" style="endArrow=block;endFill=1;html=1;strokeColor=#000000;fontSize=11;" edge="1" parent="1">
+        <mxCell id="m9" value="9. gate_candidate(), _run_finder(rule) &amp; COST_MODEL.score_trees()" style="endArrow=block;endFill=1;html=1;strokeColor=#000000;fontSize=11;" edge="1" parent="1">
           <mxGeometry relative="1" as="geometry">
             <mxPoint x="1158" y="490" as="sourcePoint" />
             <mxPoint x="925" y="490" as="targetPoint" />
@@ -147,7 +147,7 @@
             <mxPoint x="1158" y="525" as="targetPoint" />
           </mxGeometry>
         </mxCell>
-        <mxCell id="m11" value="11. _verify_candidate(): differential_test() &amp; ab_guard()" style="endArrow=block;endFill=1;html=1;strokeColor=#000000;fontSize=11;" edge="1" parent="1">
+        <mxCell id="m11" value="11. _verify_candidate(): differential_test / _auto_verify_zero_arg_stdin &amp; ab_guard" style="endArrow=block;endFill=1;html=1;strokeColor=#000000;fontSize=11;" edge="1" parent="1">
           <mxGeometry relative="1" as="geometry">
             <mxPoint x="1158" y="560" as="sourcePoint" />
             <mxPoint x="1415" y="560" as="targetPoint" />
@@ -191,7 +191,7 @@
             <mxPoint x="705" y="790" as="targetPoint" />
           </mxGeometry>
         </mxCell>
-        <mxCell id="m15" value="15. final end-to-end differential_test() &amp; bench_changed() (A/B + A/A)" style="endArrow=block;endFill=1;html=1;strokeColor=#000000;fontSize=11;" edge="1" parent="1">
+        <mxCell id="m15" value="15. _callable_defs_by_name(), final differential_test() &amp; bench_changed() (A/B + A/A)" style="endArrow=block;endFill=1;html=1;strokeColor=#000000;fontSize=11;" edge="1" parent="1">
           <mxGeometry relative="1" as="geometry">
             <mxPoint x="705" y="830" as="sourcePoint" />
             <mxPoint x="1415" y="830" as="targetPoint" />
@@ -215,7 +215,7 @@
             <mxPoint x="265" y="950" as="targetPoint" />
           </mxGeometry>
         </mxCell>
-        <mxCell id="m19" value="19. render TransformationGraph, SpeedupBarChart &amp; DiffView" style="endArrow=open;endFill=0;dashed=1;html=1;strokeColor=#000000;fontSize=11;" edge="1" parent="1">
+        <mxCell id="m19" value="19. render TransformationGraph (resolveChangeMeta), SpeedupBarChart &amp; DiffView" style="endArrow=open;endFill=0;dashed=1;html=1;strokeColor=#000000;fontSize=11;" edge="1" parent="1">
           <mxGeometry relative="1" as="geometry">
             <mxPoint x="265" y="990" as="sourcePoint" />
             <mxPoint x="90" y="990" as="targetPoint" />

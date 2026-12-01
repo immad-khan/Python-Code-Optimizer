@@ -13,8 +13,12 @@ def run_program_stdin(code, stdin="", repeats=1):
         sys.stdout, sys.stdin = buf, inbuf
         t0 = time.perf_counter()
         try:
-            exec(compiled, ns)
+            with_deadline(exec, 1.0)(compiled, ns)
             dt = time.perf_counter() - t0
+        except _Deadline:
+            dt = time.perf_counter() - t0
+            res.ok = False
+            res.error = "TimeoutError: program execution exceeded 1.00s"
         except BaseException as e:  # noqa
             dt = time.perf_counter() - t0
             res.ok = False
@@ -497,59 +501,147 @@ def _resolve_len_name(node, fn_body_stmts):
 
 
 def _match_pair_loops(outer, fn_stmts):
-    """match: for i in range(len(A)): for j in range(i+1, len(A)) [or range(len(A)) w/ i!=j]: if COND: return X"""
-    if not (isinstance(outer, ast.For) and isinstance(outer.target, ast.Name)):
+    """match: for i in range(len(A)) [or enumerate(A)]: for j in range(i+1, len(A)) [or range(len(A)) / enumerate(A) w/ i!=j]: if COND: return X"""
+    if not isinstance(outer, ast.For) or outer.orelse:
         return None
-    if not (isinstance(outer.iter, ast.Call) and is_name(outer.iter.func, "range") and len(outer.iter.args) == 1):
-        return None
-    A = _resolve_len_name(outer.iter.args[0], fn_stmts)
+    elem_i = None
+    A = None
+    if isinstance(outer.target, ast.Name):
+        if isinstance(outer.iter, ast.Call) and is_name(outer.iter.func, "range") and len(outer.iter.args) == 1 and not outer.iter.keywords:
+            A = _resolve_len_name(outer.iter.args[0], fn_stmts)
+            i = outer.target.id
+    elif isinstance(outer.target, ast.Tuple) and len(outer.target.elts) == 2 and all(isinstance(e, ast.Name) for e in outer.target.elts):
+        if isinstance(outer.iter, ast.Call) and is_name(outer.iter.func, "enumerate") and len(outer.iter.args) == 1 and not outer.iter.keywords and isinstance(outer.iter.args[0], ast.Name):
+            i, elem_i = outer.target.elts[0].id, outer.target.elts[1].id
+            A = outer.iter.args[0].id
     if A is None or len(outer.body) != 1 or not isinstance(outer.body[0], ast.For):
         return None
     inner = outer.body[0]
-    if not isinstance(inner.target, ast.Name):
+    if inner.orelse:
         return None
-    i, j = outer.target.id, inner.target.id
-    if not (isinstance(inner.iter, ast.Call) and is_name(inner.iter.func, "range")):
-        return None
-    ia = inner.iter.args
+    elem_j = None
     strict_guard = False
-    if len(ia) == 2:
-        lo, hi = ia
-        if not (isinstance(lo, ast.BinOp) and isinstance(lo.op, ast.Add) and ((is_name(lo.left, i) and is_const_int(lo.right) and lo.right.value == 1) or (is_name(lo.right, i) and is_const_int(lo.left) and lo.left.value == 1))):
+    if isinstance(inner.target, ast.Name):
+        j = inner.target.id
+        if not (isinstance(inner.iter, ast.Call) and is_name(inner.iter.func, "range") and not inner.iter.keywords):
             return None
-        if _resolve_len_name(hi, fn_stmts) != A:
+        ia = inner.iter.args
+        if len(ia) == 2:
+            lo, hi = ia
+            if not (isinstance(lo, ast.BinOp) and isinstance(lo.op, ast.Add) and ((is_name(lo.left, i) and is_const_int(lo.right) and lo.right.value == 1) or (is_name(lo.right, i) and is_const_int(lo.left) and lo.left.value == 1))):
+                return None
+            if _resolve_len_name(hi, fn_stmts) != A:
+                return None
+        elif len(ia) == 1:
+            if _resolve_len_name(ia[0], fn_stmts) != A:
+                return None
+            strict_guard = True
+        else:
             return None
-    elif len(ia) == 1:
-        if _resolve_len_name(ia[0], fn_stmts) != A:
+    elif isinstance(inner.target, ast.Tuple) and len(inner.target.elts) == 2 and all(isinstance(e, ast.Name) for e in inner.target.elts):
+        if isinstance(inner.iter, ast.Call) and is_name(inner.iter.func, "enumerate") and len(inner.iter.args) == 1 and not inner.iter.keywords and is_name(inner.iter.args[0], A):
+            j, elem_j = inner.target.elts[0].id, inner.target.elts[1].id
+            strict_guard = True
+        else:
             return None
-        strict_guard = True
     else:
         return None
     if len(inner.body) != 1 or not isinstance(inner.body[0], ast.If):
         return None
     iff = inner.body[0]
-    if iff.orelse or len(iff.body) != 1:
+    if iff.orelse:
         return None
-    action = iff.body[0]
+    cond = iff.test
+    inner_stmts = iff.body
+    if strict_guard:
+        # Support either `if i != j and COND:` or nested `if i != j: [tmp = ...;] if COND: return X`
+        if isinstance(cond, ast.BoolOp) and isinstance(cond.op, ast.And) and len(cond.values) == 2:
+            g, cond = cond.values
+            if not (isinstance(g, ast.Compare) and len(g.ops) == 1 and isinstance(g.ops[0], ast.NotEq) and {ast.unparse(g.left), ast.unparse(g.comparators[0])} == {i, j}):
+                return None
+        elif (isinstance(cond, ast.Compare) and len(cond.ops) == 1 and isinstance(cond.ops[0], ast.NotEq)
+              and {ast.unparse(cond.left), ast.unparse(cond.comparators[0])} == {i, j}):
+            if len(inner_stmts) == 1 and isinstance(inner_stmts[0], ast.If) and not inner_stmts[0].orelse:
+                cond = inner_stmts[0].test
+                inner_stmts = inner_stmts[0].body
+            elif (len(inner_stmts) == 2 and isinstance(inner_stmts[0], ast.Assign) and len(inner_stmts[0].targets) == 1
+                  and isinstance(inner_stmts[0].targets[0], ast.Name) and isinstance(inner_stmts[1], ast.If) and not inner_stmts[1].orelse):
+                tmp_nm = inner_stmts[0].targets[0].id
+                tmp_val = inner_stmts[0].value
+                sub_cond = copy.deepcopy(inner_stmts[1].test)
+                class _InlineTmp(ast.NodeTransformer):
+                    def visit_Name(self, n):
+                        if isinstance(n.ctx, ast.Load) and n.id == tmp_nm:
+                            return copy.deepcopy(tmp_val)
+                        return n
+                cond = _InlineTmp().visit(sub_cond)
+                inner_stmts = inner_stmts[1].body
+            else:
+                return None
+        else:
+            return None
+    if len(inner_stmts) != 1:
+        return None
+    action = inner_stmts[0]
     acc = None
     if isinstance(action, ast.AugAssign) and isinstance(action.target, ast.Name) and isinstance(action.op, ast.Add) and is_const_int(action.value) and action.value.value == 1:
         acc = action.target.id
     elif not isinstance(action, ast.Return):
         return None
-    cond = iff.test
-    if strict_guard:
-        # expect: i != j and COND
-        if not (isinstance(cond, ast.BoolOp) and isinstance(cond.op, ast.And) and len(cond.values) == 2):
-            return None
-        g, cond = cond.values
-        if not (isinstance(g, ast.Compare) and len(g.ops) == 1 and isinstance(g.ops[0], ast.NotEq) and {ast.unparse(g.left), ast.unparse(g.comparators[0])} == {i, j}):
-            return None
-    ret = iff.body[0].value if acc is None else None
-    return {"A": A, "i": i, "j": j, "cond": cond, "ret": ret, "acc": acc}
+    ret = action.value if acc is None else None
+    return {"A": A, "i": i, "j": j, "elem_i": elem_i, "elem_j": elem_j, "cond": cond, "ret": ret, "acc": acc}
 
 
-def _is_sub(node, A, idx):
+def _is_sub(node, A, idx, elem_alias=None):
+    if elem_alias is not None and is_name(node, elem_alias):
+        return True
     return isinstance(node, ast.Subscript) and is_name(node.value, A) and is_name(node.slice, idx)
+
+
+def _match_three_sum_loop(outer, fn_stmts):
+    """Match `for i in range(len(A)): for j in range(i+1, len(A)): for k in range(j+1, len(A)): if A[i]+A[j]+A[k] == T: return BoolConst`."""
+    if not (isinstance(outer, ast.For) and isinstance(outer.target, ast.Name) and not outer.orelse):
+        return None
+    if not (isinstance(outer.iter, ast.Call) and is_name(outer.iter.func, "range") and len(outer.iter.args) == 1 and not outer.iter.keywords):
+        return None
+    A = _resolve_len_name(outer.iter.args[0], fn_stmts)
+    if A is None or len(outer.body) != 1 or not isinstance(outer.body[0], ast.For):
+        return None
+    mid = outer.body[0]
+    if not (isinstance(mid.target, ast.Name) and not mid.orelse and len(mid.body) == 1 and isinstance(mid.body[0], ast.For)):
+        return None
+    inner = mid.body[0]
+    if not (isinstance(inner.target, ast.Name) and not inner.orelse and len(inner.body) == 1 and isinstance(inner.body[0], ast.If)):
+        return None
+    i, j, k_var = outer.target.id, mid.target.id, inner.target.id
+    for lp, prev_idx in ((mid, i), (inner, j)):
+        if not (isinstance(lp.iter, ast.Call) and is_name(lp.iter.func, "range") and len(lp.iter.args) == 2 and not lp.iter.keywords):
+            return None
+        lo, hi = lp.iter.args
+        if not (isinstance(lo, ast.BinOp) and isinstance(lo.op, ast.Add) and ((is_name(lo.left, prev_idx) and is_const_int(lo.right) and lo.right.value == 1) or (is_name(lo.right, prev_idx) and is_const_int(lo.left) and lo.left.value == 1))):
+            return None
+        if _resolve_len_name(hi, fn_stmts) != A:
+            return None
+    iff = inner.body[0]
+    if iff.orelse or len(iff.body) != 1 or not isinstance(iff.body[0], ast.Return):
+        return None
+    rv = iff.body[0].value
+    if not (isinstance(rv, ast.Constant) and isinstance(rv.value, bool)):
+        return None
+    cond = iff.test
+    if not (isinstance(cond, ast.Compare) and len(cond.ops) == 1 and isinstance(cond.ops[0], ast.Eq)):
+        return None
+    for X, Y in ((cond.left, cond.comparators[0]), (cond.comparators[0], cond.left)):
+        if isinstance(X, ast.BinOp) and isinstance(X.op, ast.Add) and isinstance(X.left, ast.BinOp) and isinstance(X.left.op, ast.Add):
+            terms = [X.left.left, X.left.right, X.right]
+            matched = set()
+            for t in terms:
+                for idx_nm in (i, j, k_var):
+                    if _is_sub(t, A, idx_nm):
+                        matched.add(idx_nm)
+            if matched == {i, j, k_var} and not (node_names(Y) & {i, j, k_var}) and _pure(Y):
+                return (A, Y, rv.value)
+    return None
 
 
 def t_pair_patterns(tree):
@@ -557,19 +649,110 @@ def t_pair_patterns(tree):
     for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
         for lst_field, stmts in list(iter_stmt_lists(fn)):
             for k, s in enumerate(list(stmts)):
+                if in_generated_fallback(s):
+                    continue
+                # --- 3-SUM decision: O(n³) -> O(n²) sort + two pointers
+                m3 = _match_three_sum_loop(s, fn.body)
+                if m3 is not None:
+                    A, T_node, ret_bool = m3
+                    tsrc = ast.unparse(T_node)
+                    used = _all_names(tree)
+                    sv = _fresh("_s", used); used.add(sv)
+                    nv = _fresh("_n", used); used.add(nv)
+                    iv = _fresh("_i", used); used.add(iv)
+                    lov = _fresh("_lo", used); used.add(lov)
+                    hiv = _fresh("_hi", used); used.add(hiv)
+                    tv = _fresh("_tot", used); used.add(tv)
+                    body_3sum = (
+                        f"{sv} = sorted({A})\n"
+                        f"{nv} = len({sv})\n"
+                        f"for {iv} in range({nv} - 2):\n"
+                        f"    if {iv} > 0 and {sv}[{iv}] == {sv}[{iv} - 1]:\n"
+                        f"        continue\n"
+                        f"    if {sv}[{iv}] + {sv}[{iv} + 1] + {sv}[{iv} + 2] > ({tsrc}):\n"
+                        f"        break\n"
+                        f"    if {sv}[{iv}] + {sv}[{nv} - 2] + {sv}[{nv} - 1] < ({tsrc}):\n"
+                        f"        continue\n"
+                        f"    {lov}, {hiv} = {iv} + 1, {nv} - 1\n"
+                        f"    while {lov} < {hiv}:\n"
+                        f"        {tv} = {sv}[{iv}] + {sv}[{lov}] + {sv}[{hiv}]\n"
+                        f"        if {tv} == ({tsrc}):\n"
+                        f"            return {ret_bool!r}\n"
+                        f"        if {tv} < ({tsrc}):\n"
+                        f"            {lov} += 1\n"
+                        f"        else:\n"
+                        f"            {hiv} -= 1\n"
+                    )
+                    guard_3sum = f"isinstance({A}, (list, tuple)) and isinstance(({tsrc}), int) and all(isinstance(_v, int) for _v in {A})"
+                    wrapped = [ast.fix_missing_locations(ast.If(
+                        test=ast.parse(guard_3sum, mode="eval").body,
+                        body=ast.parse(body_3sum).body,
+                        orelse=[copy.deepcopy(s)],
+                    ))]
+                    changes.append(("replace_stmt", fn.name, (stmts, k, wrapped), Change(
+                        "3-SUM triple loop → sorted two-pointer scan (O(n³) → O(n²))",
+                        f"Sorting `{A}` once in O(n log n) allows a linear two-pointer sweep per anchor index in O(n²) instead of enumerating all n³ triples.",
+                        fn.name, ast.unparse(s), _stmts_src(wrapped))))
+                    continue
+
                 m = _match_pair_loops(s, fn.body)
                 if not m:
                     continue
                 A, i, j, cond, ret, acc = m["A"], m["i"], m["j"], m["cond"], m["ret"], m["acc"]
+                ei, ej = m.get("elem_i"), m.get("elem_j")
                 ret_src = ast.unparse(ret) if ret is not None else "None"
+                used = _all_names(tree)
+
+                # --- 1D Close-Elements / Pairwise Distance Threshold: `abs(A[i] - A[j]) < thr` (or `<= thr`) -> O(n log n) sort
+                if (acc is None and isinstance(ret, ast.Constant) and isinstance(ret.value, bool)
+                        and isinstance(cond, ast.Compare) and len(cond.ops) == 1
+                        and isinstance(cond.ops[0], (ast.Lt, ast.LtE))):
+                    abs_call, thr_node = cond.left, cond.comparators[0]
+                    if (isinstance(abs_call, ast.Call) and is_name(abs_call.func, "abs") and len(abs_call.args) == 1
+                            and not abs_call.keywords and isinstance(abs_call.args[0], ast.BinOp)
+                            and isinstance(abs_call.args[0].op, ast.Sub)
+                            and not (node_names(thr_node) & {i, j, ei, ej}) and _pure(thr_node)):
+                        sub_l, sub_r = abs_call.args[0].left, abs_call.args[0].right
+                        if ((_is_sub(sub_l, A, i, ei) and _is_sub(sub_r, A, j, ej))
+                                or (_is_sub(sub_l, A, j, ej) and _is_sub(sub_r, A, i, ei))):
+                            op_str = "<" if isinstance(cond.ops[0], ast.Lt) else "<="
+                            thr_s = ast.unparse(thr_node)
+                            sv = _fresh("_s", used); used.add(sv)
+                            kv = _fresh("_k", used); used.add(kv)
+                            tv = _fresh("_thr", used); used.add(tv)
+                            pos_chk = f"{tv} > 0" if op_str == "<" else f"{tv} >= 0"
+                            close_body = (
+                                f"{tv} = {thr_s}\n"
+                                f"if {pos_chk} and len({A}) >= 2:\n"
+                                f"    if abs({A}[0] - {A}[1]) {op_str} {tv}:\n"
+                                f"        return {ret.value!r}\n"
+                                f"    {sv} = sorted({A})\n"
+                                f"    for {kv} in range(len({sv}) - 1):\n"
+                                f"        if {sv}[{kv} + 1] - {sv}[{kv}] {op_str} {tv}:\n"
+                                f"            return {ret.value!r}\n"
+                            )
+                            close_guard = (
+                                f"isinstance({A}, (list, tuple)) and isinstance(({thr_s}), (int, float)) "
+                                f"and ({thr_s}) == ({thr_s}) and all(isinstance(_v, (int, float)) and _v == _v for _v in {A})"
+                            )
+                            wrapped = [ast.fix_missing_locations(ast.If(
+                                test=ast.parse(close_guard, mode="eval").body,
+                                body=ast.parse(close_body).body,
+                                orelse=[copy.deepcopy(s)],
+                            ))]
+                            changes.append(("replace_stmt", fn.name, (stmts, k, wrapped), Change(
+                                "Pairwise distance threshold → sorted adjacent scan (O(n²) → O(n log n))",
+                                f"In 1D, the minimum `abs(x - y)` always occurs between adjacent elements after sorting `{A}`, reducing O(n²) pair checks to O(n log n).",
+                                fn.name, ast.unparse(s), _stmts_src(wrapped))))
+                            continue
+
                 if not (isinstance(cond, ast.Compare) and len(cond.ops) == 1 and isinstance(cond.ops[0], ast.Eq)):
                     continue
                 L, R = cond.left, cond.comparators[0]
-                used = _all_names(tree)
                 if acc is not None:
                     # ---- counting pairs
                     cnt = _fresh(f"{A}_counts", used)
-                    if (_is_sub(L, A, i) and _is_sub(R, A, j)) or (_is_sub(L, A, j) and _is_sub(R, A, i)):
+                    if (_is_sub(L, A, i, ei) and _is_sub(R, A, j, ej)) or (_is_sub(L, A, j, ej) and _is_sub(R, A, i, ei)):
                         body = f"{cnt} = collections.Counter({A})\n{acc} += sum(c * (c - 1) // 2 for c in {cnt}.values())"
                         title = "Count equal pairs with a Counter"
                         detail = f"Instead of comparing all pairs (O(n²)), count each value once: a value occurring c times forms c·(c−1)/2 equal pairs."
@@ -578,7 +761,7 @@ def t_pair_patterns(tree):
                         for X, Y in ((L, R), (R, L)):
                             if isinstance(X, ast.BinOp) and isinstance(X.op, ast.Add):
                                 a1, a2 = X.left, X.right
-                                if ((_is_sub(a1, A, i) and _is_sub(a2, A, j)) or (_is_sub(a1, A, j) and _is_sub(a2, A, i))) and not (node_names(Y) & {i, j}):
+                                if ((_is_sub(a1, A, i, ei) and _is_sub(a2, A, j, ej)) or (_is_sub(a1, A, j, ej) and _is_sub(a2, A, i, ei))) and not (node_names(Y) & {i, j, ei, ej}):
                                     T = Y
                         if T is None:
                             continue
@@ -600,7 +783,7 @@ def t_pair_patterns(tree):
                         title + " (ints only, fallback kept)", detail, fn.name, ast.unparse(s), _stmts_src(wrapped))))
                     continue
                 # --- duplicates: A[i] == A[j] -> return True/..
-                if (_is_sub(L, A, i) and _is_sub(R, A, j)) or (_is_sub(L, A, j) and _is_sub(R, A, i)):
+                if (_is_sub(L, A, i, ei) and _is_sub(R, A, j, ej)) or (_is_sub(L, A, j, ej) and _is_sub(R, A, i, ei)):
                     if ret_src in ("True", "False", "None") or isinstance(ret, ast.Constant):
                         new = ast.parse(f"if len(set({A})) != len({A}):\n    return {ret_src}").body[0]
                         guarded = ast.If(test=ast.parse(LISTLIKE.format(var=A) + " and " + HASHSAFE.format(var=A), mode="eval").body,
@@ -615,8 +798,8 @@ def t_pair_patterns(tree):
                 for X, Y in ((L, R), (R, L)):
                     if isinstance(X, ast.BinOp) and isinstance(X.op, ast.Add):
                         a1, a2 = X.left, X.right
-                        if (_is_sub(a1, A, i) and _is_sub(a2, A, j)) or (_is_sub(a1, A, j) and _is_sub(a2, A, i)):
-                            if i not in node_names(Y) and j not in node_names(Y):
+                        if (_is_sub(a1, A, i, ei) and _is_sub(a2, A, j, ej)) or (_is_sub(a1, A, j, ej) and _is_sub(a2, A, i, ei)):
+                            if not (node_names(Y) & {i, j, ei, ej}):
                                 T = Y
                 if T is None:
                     continue
@@ -814,40 +997,79 @@ def t_prime_sqrt(tree):
                         f"Checking divisors up to `math.isqrt({num_name})` replaces O(num) inner scans with O(√num).",
                         fn.name if fn else "<module>", before, ast.unparse(new_iter))))
 
-    # 2. Standalone single-number primality check `def is_prime(n):` -> trial division up to √n
-    for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
-        if len(fn.args.args) != 1:
-            continue
-        n_name = fn.args.args[0].arg
-        for lp in [x for x in ast.walk(fn) if isinstance(x, ast.For)]:
-            if id(lp) in sieve_inner_loops:
-                continue
-            it = lp.iter
-            if not (isinstance(it, ast.Call) and is_name(it.func, "range") and len(it.args) == 2 and is_const_int(it.args[0]) and it.args[0].value == 2):
-                continue
-            hi = it.args[1]
-            hi_src = ast.unparse(hi)
-            if hi_src not in (n_name, f"{n_name} - 1", f"{n_name} // 2 + 1", f"{n_name} // 2"):
-                continue
-            var = lp.target.id if isinstance(lp.target, ast.Name) else None
-            if var is None:
-                continue
-            found = False
-            for s in lp.body:
-                if isinstance(s, ast.If) and isinstance(s.test, ast.Compare) and len(s.body) == 1 and isinstance(s.body[0], ast.Return):
-                    t = s.test
-                    if isinstance(t.left, ast.BinOp) and isinstance(t.left.op, ast.Mod) and is_name(t.left.left, n_name) and is_name(t.left.right, var) and isinstance(t.ops[0], ast.Eq) and is_const_int(t.comparators[0]) and t.comparators[0].value == 0:
-                        rv = s.body[0].value
-                        if isinstance(rv, ast.Constant) and rv.value is False:
-                            found = True
-            if not found:
-                continue
-            before = ast.unparse(lp.iter)
-            new_iter = ast.parse(f"range(2, math.isqrt(max({n_name}, 0)) + 1)").body[0].value
-            changes.append(("replace_iter", fn.name, (lp, new_iter, ("math", None)), Change(
-                "Trial division only up to √n",
-                f"If `{n_name}` has a divisor larger than √{n_name}, it also has one smaller than √{n_name}, so checking up to `isqrt({n_name})` is sufficient: O(n) → O(√n).",
-                fn.name, before, ast.unparse(new_iter))))
+    # 2. General trial-division loop `for d in range(2, X):` -> check only up to √X
+    for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        fn = scope if isinstance(scope, ast.FunctionDef) else None
+        for sub_node in ast.walk(scope):
+            for _, stmts in list(iter_stmt_lists(sub_node)):
+                if stmts and (_enclosing_function(stmts[0]) is not fn):
+                    continue
+                for idx_s, lp in enumerate(list(stmts)):
+                    if not isinstance(lp, ast.For) or lp.orelse or id(lp) in sieve_inner_loops or in_generated_fallback(lp):
+                        continue
+                    it = lp.iter
+                    if not (isinstance(it, ast.Call) and is_name(it.func, "range") and len(it.args) == 2 and not it.keywords
+                            and is_const_int(it.args[0]) and it.args[0].value == 2):
+                        continue
+                    var = lp.target.id if isinstance(lp.target, ast.Name) else None
+                    if var is None:
+                        continue
+                    after_names = set().union(*(node_names(st) for st in stmts[idx_s + 1:])) if idx_s + 1 < len(stmts) else set()
+                    if var in after_names or len(lp.body) != 1:
+                        continue
+                    iff = lp.body[0]
+                    if not (isinstance(iff, ast.If) and not iff.orelse and isinstance(iff.test, ast.Compare)
+                            and len(iff.test.ops) == 1 and isinstance(iff.test.ops[0], ast.Eq)
+                            and is_const_int(iff.test.comparators[0]) and iff.test.comparators[0].value == 0
+                            and isinstance(iff.test.left, ast.BinOp) and isinstance(iff.test.left.op, ast.Mod)
+                            and is_name(iff.test.left.right, var)):
+                        continue
+                    num_expr = iff.test.left.left
+                    if not _pure(num_expr) or var in node_names(num_expr):
+                        continue
+                    num_s = ast.unparse(num_expr)
+                    hi_s = ast.unparse(it.args[1])
+                    if hi_s not in (num_s, f"{num_s} - 1", f"({num_s}) - 1", f"{num_s} // 2 + 1", f"({num_s}) // 2 + 1"):
+                        continue
+                    # Accept either `return BoolConst` OR monotone flag set `flag = Const; [break]` initialized earlier in `stmts`
+                    is_ret_bool = (
+                        len(iff.body) == 1 and isinstance(iff.body[0], ast.Return)
+                        and isinstance(iff.body[0].value, ast.Constant) and isinstance(iff.body[0].value.value, bool)
+                    )
+                    is_flag_set = False
+                    need_break = False
+                    if (not is_ret_bool and idx_s >= 1 and len(iff.body) in (1, 2)
+                            and isinstance(iff.body[0], ast.Assign) and len(iff.body[0].targets) == 1
+                            and isinstance(iff.body[0].targets[0], ast.Name)
+                            and isinstance(iff.body[0].value, ast.Constant)
+                            and isinstance(iff.body[0].value.value, (bool, int))
+                            and (len(iff.body) == 1 or isinstance(iff.body[1], ast.Break))):
+                        flag_nm = iff.body[0].targets[0].id
+                        for prev in stmts[:idx_s]:
+                            if (isinstance(prev, ast.Assign) and len(prev.targets) == 1 and is_name(prev.targets[0], flag_nm)
+                                    and isinstance(prev.value, ast.Constant) and isinstance(prev.value.value, (bool, int))):
+                                is_flag_set = True
+                                need_break = (len(iff.body) == 1)
+                                break
+                    if not (is_ret_bool or is_flag_set):
+                        continue
+                    new_iter_src = f"range(2, math.isqrt({num_s}) + 1 if type({num_s}) is int and ({num_s}) >= 4 else ({hi_s}))"
+                    if need_break:
+                        new_lp = copy.deepcopy(lp)
+                        new_lp.iter = ast.parse(new_iter_src, mode="eval").body
+                        new_lp.body[0].body.append(ast.Break())
+                        ast.fix_missing_locations(new_lp)
+                        changes.append(("replace_stmt_import", fn.name if fn else None, (stmts, idx_s, [new_lp], ("math", None)), Change(
+                            "Trial division only up to √n with early break",
+                            f"If `{num_s}` has any composite factor, its smallest divisor is ≤ `isqrt({num_s})`, reducing O(n) checks to O(√n).",
+                            fn.name if fn else "<module>", ast.unparse(lp), ast.unparse(new_lp))))
+                    else:
+                        before = ast.unparse(lp.iter)
+                        new_iter = ast.parse(new_iter_src, mode="eval").body
+                        changes.append(("replace_iter", fn.name if fn else None, (lp, new_iter, ("math", None)), Change(
+                            "Trial division only up to √n",
+                            f"If `{num_s}` has a divisor larger than √({num_s}), it also has one ≤ `isqrt({num_s})`, so checking up to √n suffices: O(n) → O(√n).",
+                            fn.name if fn else "<module>", before, ast.unparse(new_iter))))
     return changes
 
 
@@ -1455,14 +1677,31 @@ def t_nested_equality(tree):
         body = iff.body
         has_break = isinstance(body[-1], ast.Break)
         ends_return = isinstance(body[-1], ast.Return)
-        if not (has_break or ends_return):
+        fn = _enclosing_function(inner)
+        scope_root = fn if fn is not None else tree
+        known_sets = {
+            st.targets[0].id
+            for st in ast.walk(scope_root)
+            if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name)
+            and isinstance(st.value, ast.Call) and is_name(st.value.func, "set") and not st.value.args and not st.value.keywords
+        }
+        is_idempotent = False
+        if len(body) == 1:
+            b0 = body[0]
+            if (isinstance(b0, ast.Expr) and isinstance(b0.value, ast.Call) and call_name(b0.value) == ".add"
+                    and isinstance(b0.value.func.value, ast.Name) and b0.value.func.value.id in known_sets
+                    and len(b0.value.args) == 1 and _pure(b0.value.args[0]) and y not in node_names(b0.value.args[0])):
+                is_idempotent = True
+            elif (isinstance(b0, ast.Assign) and len(b0.targets) == 1 and isinstance(b0.targets[0], ast.Name)
+                  and isinstance(b0.value, ast.Constant)):
+                is_idempotent = True
+        if not (has_break or ends_return or is_idempotent):
             continue
         inner_stmts = body[:-1] if has_break else body
         if y in set().union(*[node_names(s) for s in inner_stmts]) if inner_stmts else False:
             continue
         if B in names_written(outer):
             continue
-        fn = _enclosing_function(inner)
         lst, idx = _parent_stmt_list(outer)
         if lst is None:
             continue
@@ -1479,7 +1718,7 @@ def t_nested_equality(tree):
 def apply_nested_eq(tree, payload):
     inner, outer, lst, idx, B, set_name, x, inner_stmts = payload
     yv = "_y_guard"
-    fast = ast.Compare(left=ast.Name(id=x, ctx=ast.Load()), ops=[ast.In()], comparators=[ast.Name(id=set_name, ctx=ast.Load())])
+    fast = ast.parse(f"not isinstance({x}, (list, dict, set)) and {x} in {set_name}", mode="eval").body
     slow = ast.Call(func=ast.Name(id="any", ctx=ast.Load()), args=[ast.GeneratorExp(
         elt=ast.Compare(left=ast.Name(id=x, ctx=ast.Load()), ops=[ast.Eq()], comparators=[ast.Name(id=yv, ctx=ast.Load())]),
         generators=[ast.comprehension(target=ast.Name(id=yv, ctx=ast.Store()), iter=ast.Name(id=B, ctx=ast.Load()), ifs=[], is_async=0)])], keywords=[])
@@ -2100,6 +2339,8 @@ def t_closed_form(tree):
     for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
         for _, stmts in iter_stmt_lists(scope):
             for k, s in enumerate(stmts):
+                if in_generated_fallback(s):
+                    continue
                 if not (isinstance(s, ast.For) and isinstance(s.target, ast.Name) and len(s.body) == 1 and not s.orelse):
                     continue
                 it = s.iter
@@ -2122,42 +2363,77 @@ def t_closed_form(tree):
                 rng_call = ast.unparse(it)
                 fn = scope if isinstance(scope, ast.FunctionDef) else None
                 vsrc = ast.unparse(rhs_val)
-                new = None
+                acc_is_const_int = (
+                    k > 0 and isinstance(stmts[k - 1], ast.Assign)
+                    and len(stmts[k - 1].targets) == 1 and is_name(stmts[k - 1].targets[0], acc)
+                    and is_const_int(stmts[k - 1].value)
+                )
+                rhs_is_const_int = is_const_int(rhs_val)
+                new_stmt = None
+                new_src_disp = None
                 needs_math = False
+                ch_kind = "complexity"
+                guard_cond = None
                 if isinstance(op, ast.Add) and vsrc == var:
-                    new = f"{acc} += ({hi} - ({lo})) * (({lo}) + {hi} - 1) // 2 if {rng_call} else 0"
+                    fast_expr = f"{acc} += ({hi} - ({lo})) * (({lo}) + {hi} - 1) // 2 if {rng_call} else 0"
+                    if not acc_is_const_int:
+                        guard_cond = f"type({acc}) is int"
                     title = "Arithmetic series in closed form"
                     detail = f"`sum(range({lo}, {hi}))` equals (count × (first + last)) / 2 — a constant-time formula replaces the O(n) loop."
                 elif isinstance(op, ast.Add) and vsrc in (f"{var} * {var}", f"{var} ** 2") and lo in ("0", "1"):
-                    new = f"{acc} += ({hi} - 1) * {hi} * (2 * {hi} - 1) // 6 if {rng_call} and {hi} > 1 else 0"
+                    fast_expr = f"{acc} += ({hi} - 1) * {hi} * (2 * {hi} - 1) // 6 if {rng_call} and {hi} > 1 else 0"
+                    if not acc_is_const_int:
+                        guard_cond = f"type({acc}) is int"
                     title = "Sum of squares in closed form"
                     detail = "Σ i² = (n−1)·n·(2n−1)/6 — constant time instead of a linear loop."
                 elif isinstance(op, ast.Add) and vsrc in (f"{var} * {var} * {var}", f"{var} ** 3") and lo in ("0", "1"):
-                    new = f"{acc} += (({hi} - 1) * {hi} // 2) ** 2 if {rng_call} and {hi} > 1 else 0"
+                    fast_expr = f"{acc} += (({hi} - 1) * {hi} // 2) ** 2 if {rng_call} and {hi} > 1 else 0"
+                    if not acc_is_const_int:
+                        guard_cond = f"type({acc}) is int"
                     title = "Sum of cubes in closed form"
                     detail = "Σ i³ = ((n−1)·n/2)² — Nicomachus's closed-form identity replaces the O(n) loop in O(1)."
                 elif isinstance(op, ast.Mult) and vsrc == var and lo in ("1", "2"):
-                    new = f"{acc} *= math.factorial({hi_m1}) if {rng_call} else 1"
+                    fast_expr = f"{acc} *= math.factorial({hi_m1}) if {rng_call} else 1"
+                    if not acc_is_const_int:
+                        guard_cond = f"type({acc}) is int"
                     needs_math = True
+                    ch_kind = "constant"
                     title = "Rising product loop → `math.factorial()`"
                     detail = "Product of consecutive integers `1..n` is `math.factorial(n)`, computed in C via divide-and-conquer binary splitting."
                 elif isinstance(op, ast.Mult) and var not in node_names(rhs_val) and acc not in node_names(rhs_val) and lo == "0" and _pure(rhs_val):
-                    new = f"{acc} *= ({vsrc}) ** ({hi}) if {rng_call} else 1"
+                    fast_expr = f"{acc} *= ({vsrc}) ** ({hi}) if {rng_call} else 1"
+                    if not (acc_is_const_int and rhs_is_const_int):
+                        rhs_chk = f"isinstance({vsrc}, int)" if isinstance(rhs_val, ast.Name) else f"(not {rng_call} or isinstance(({vsrc}), int))"
+                        guard_cond = rhs_chk if acc_is_const_int else f"type({acc}) is int and {rhs_chk}"
                     title = "Repeated multiplication → exponentiation"
-                    detail = "Multiplying by the same factor n times is just `base ** n`, which Python computes with O(log n) squarings."
+                    detail = "Multiplying an integer factor n times is `base ** n` (O(log n) binary squaring), falling back to sequential multiplication for floats to preserve IEEE-754 rounding."
                 elif isinstance(op, ast.Add) and var not in node_names(rhs_val) and acc not in node_names(rhs_val) and _pure(rhs_val):
-                    new = f"{acc} += ({vsrc}) * ({hi} - ({lo})) if {rng_call} else 0"
+                    fast_expr = f"{acc} += ({vsrc}) * ({hi} - ({lo})) if {rng_call} else 0"
+                    if not (acc_is_const_int and rhs_is_const_int):
+                        rhs_chk = f"isinstance({vsrc}, int)" if isinstance(rhs_val, ast.Name) else f"(not {rng_call} or isinstance(({vsrc}), int))"
+                        guard_cond = rhs_chk if acc_is_const_int else f"type({acc}) is int and {rhs_chk}"
                     title = "Repeated addition → multiplication"
-                    detail = "Adding a loop-invariant value n times is `value * n`: O(n) → O(1)."
-                if new is None:
+                    detail = "Adding a loop-invariant integer n times is `value * n`: O(n) → O(1) (preserving sequential rounding for floats)."
+                else:
                     continue
-                new_stmt = ast.parse(new).body[0]
+                fast_stmt = ast.parse(fast_expr).body[0]
+                if guard_cond is not None:
+                    new_stmt = ast.If(
+                        test=ast.parse(guard_cond, mode="eval").body,
+                        body=[fast_stmt],
+                        orelse=[copy.deepcopy(s)],
+                    )
+                    ast.fix_missing_locations(new_stmt)
+                    new_src_disp = ast.unparse(new_stmt)
+                else:
+                    new_stmt = fast_stmt
+                    new_src_disp = fast_expr
                 if needs_math:
                     changes.append(("replace_stmt_import", fn.name if fn else None, (stmts, k, [new_stmt], ("math",)), Change(
-                        title, detail, fn.name if fn else "<module>", ast.unparse(s), new)))
+                        title, detail, fn.name if fn else "<module>", ast.unparse(s), new_src_disp, kind=ch_kind)))
                 else:
                     changes.append(("replace_stmt", fn.name if fn else None, (stmts, k, [new_stmt]), Change(
-                        title, detail, fn.name if fn else "<module>", ast.unparse(s), new)))
+                        title, detail, fn.name if fn else "<module>", ast.unparse(s), new_src_disp, kind=ch_kind)))
     return changes
 
 
@@ -3225,18 +3501,33 @@ def defs_only_source(source):
 
 
 def load_namespace(source, name="__bench__", full=False):
+    import typing as _typing_mod
+    _typing_fallbacks = {
+        k: getattr(_typing_mod, k)
+        for k in ("Any", "Callable", "Deque", "Dict", "FrozenSet", "Iterable", "Iterator",
+                  "List", "Mapping", "Optional", "Sequence", "Set", "Tuple", "Union")
+        if hasattr(_typing_mod, k)
+    }
     srcs = [source] if full else [defs_only_source(source), source]
     for src in srcs:
-        ns = {"__name__": name}
-        old = sys.stdout
-        sys.stdout = io.StringIO()
-        try:
-            exec(compile(src, "<ns>", "exec"), ns)
-            return ns
-        except BaseException:  # noqa
-            continue
-        finally:
-            sys.stdout = old
+        for with_typing in (False, True):
+            ns = {"__name__": name}
+            if with_typing:
+                ns.update(_typing_fallbacks)
+            old = sys.stdout
+            old_in = sys.stdin
+            sys.stdout = io.StringIO()
+            sys.stdin = io.StringIO("")
+            try:
+                with_deadline(exec, 0.35)(compile(src, "<ns>", "exec"), ns)
+                return ns
+            except NameError:
+                continue
+            except BaseException:  # noqa
+                break
+            finally:
+                sys.stdout = old
+                sys.stdin = old_in
     return None
 
 
@@ -3282,7 +3573,7 @@ def ab_guard(cur_src, new_src, fn_name, tags, exp_like=False):
         na, nb = load_namespace(cur_src, "__guard_a__"), load_namespace(new_src, "__guard_b__")
         if na is None or nb is None:
             return None
-        fa, fb = na.get(fn_name), nb.get(fn_name)
+        fa, fb = _resolve_fn_callable(na, fn_name), _resolve_fn_callable(nb, fn_name)
         if not callable(fa) or not callable(fb):
             return None
         tags = probe_signature_prioritized(fa, tags)
