@@ -442,64 +442,128 @@ def _resolve_callable_owner(tree, fn_name):
     return fn_name
 
 
-def _synthesize_stdin_streams():
-    """Deterministic multi-shape competitive-programming stdin corpus for 0-arg `input()` solvers."""
+def _extract_stdin_hints_from_src(src):
+    """Inspect AST of a 0-arg `input()` solver to prioritize matching stdin shapes & alphabets."""
+    hints = {"tuple_lens": set(), "chars": []}
+    try:
+        tree = ast.parse(src)
+    except Exception:
+        return hints
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], (ast.Tuple, ast.List)):
+            if "input" in ast.unparse(n.value):
+                hints["tuple_lens"].add(len(n.targets[0].elts))
+        elif isinstance(n, ast.Constant) and isinstance(n.value, str) and 1 <= len(n.value) <= 6:
+            s = n.value.strip()
+            if s and s not in ("YES", "NO", "Yes", "No", "Impossible", "Possible", "-1"):
+                for ch in s:
+                    if ch not in hints["chars"] and len(hints["chars"]) < 10:
+                        hints["chars"].append(ch)
+    return hints
+
+
+def _synthesize_stdin_streams(src=""):
+    """Deterministic multi-shape competitive-programming stdin corpus for 0-arg `input()` solvers.
+    Every major input family provides >= 20 distinct streams so `min_valid=18` is satisfied cleanly."""
     rng = random.Random(20261128)
+    hints = _extract_stdin_hints_from_src(src) if src else {"tuple_lens": set(), "chars": []}
+    alpha_custom = "".join(hints["chars"]) if len(hints["chars"]) >= 2 else "abc01"
     streams = []
-    # 1. Single integer `n`
-    for n in (0, 1, 2, 3, 4, 5, 7, 10, 15, 24, 36):
+
+    # 0. AST-guided k-int tuple lines (`a, b, c = map(int, input().split())`)
+    for k_len in sorted(hints["tuple_lens"]):
+        if 2 <= k_len <= 6:
+            for trial in range(22):
+                vals = [rng.randint(1, 30 + trial * 3) for _ in range(k_len)]
+                streams.append(" ".join(map(str, vals)) + "\n")
+
+    # 1. Single integer `n` (24 streams: small, composite, prime, powers of 2, medium)
+    for n in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 16, 18, 20, 24, 30, 36, 48, 60, 72, 100, 144):
         streams.append(f"{n}\n")
-    # 2. `n` followed by `n` space-separated ints (positive, signed, duplicates)
-    for n in (1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 25):
+
+    # 2. Pair and triple of space-separated ints on 1 line (`a b` and `a b c` — 20 each)
+    for a, b in ((1, 1), (1, 2), (2, 3), (3, 5), (4, 6), (6, 9), (8, 12), (10, 15), (12, 18), (14, 21),
+                 (5, 10), (7, 14), (9, 12), (15, 25), (16, 24), (20, 30), (24, 36), (35, 49), (42, 56), (48, 64)):
+        streams.append(f"{a} {b}\n")
+    for trial in range(20):
+        a, b, c = rng.randint(1, 20), rng.randint(1, 20), rng.randint(1, 20)
+        streams.append(f"{a} {b} {c}\n")
+
+    # 3. `n` followed by `n` space-separated ints (positive, signed, duplicates — 24 streams)
+    for n in (1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 28):
         arr = [rng.randint(1, max(3, n)) for _ in range(n)]
         streams.append(f"{n}\n" + " ".join(map(str, arr)) + "\n")
         arr_s = [rng.randint(-5, 8) for _ in range(n)]
         streams.append(f"{n}\n" + " ".join(map(str, arr_s)) + "\n")
-    # 3. `n k` followed by `n` space-separated ints
-    for n in (1, 3, 5, 8, 12, 16, 20):
+
+    # 4. `n k` followed by `n` space-separated ints (30 streams)
+    for n in (1, 3, 5, 8, 12, 18):
         for k in (0, 1, 2, max(1, n // 2), n):
             arr = [rng.randint(1, 9) for _ in range(n)]
             streams.append(f"{n} {k}\n" + " ".join(map(str, arr)) + "\n")
-    # 4. `n` followed by `n` lines of single ints or pairs
-    for n in (1, 2, 4, 6, 10):
-        lines1 = "\n".join(str(rng.randint(1, 15)) for _ in range(n))
-        streams.append(f"{n}\n{lines1}\n")
-        lines2 = "\n".join(f"{rng.randint(1, 10)} {rng.randint(1, 10)}" for _ in range(n))
-        streams.append(f"{n}\n{lines2}\n")
-    # 5. `n m` followed by two arrays or `n x m` grid
-    for n, m in ((2, 2), (3, 4), (4, 4), (5, 3), (6, 6)):
-        a1 = " ".join(str(rng.randint(1, 9)) for _ in range(n))
-        a2 = " ".join(str(rng.randint(1, 9)) for _ in range(m))
-        streams.append(f"{n} {m}\n{a1}\n{a2}\n")
-        grid = "\n".join(" ".join(str(rng.randint(0, 5)) for _ in range(m)) for _ in range(n))
-        streams.append(f"{n} {m}\n{grid}\n")
-    # 6. `T` testcases of `n` + `n` ints, `n k` + `n` ints, or `n` + string
-    for t in (1, 2, 3):
-        tc_arr = [f"{t}"]
-        tc_nk = [f"{t}"]
-        tc_str = [f"{t}"]
-        for _ in range(t):
-            nn = rng.randint(2, 8)
-            kk = rng.randint(1, nn)
-            vals = " ".join(str(rng.randint(1, 9)) for _ in range(nn))
-            s_val = "".join(rng.choice("abc01") for _ in range(nn))
-            tc_arr.extend([str(nn), vals])
-            tc_nk.extend([f"{nn} {kk}", vals])
-            tc_str.extend([str(nn), s_val])
-        streams.append("\n".join(tc_arr) + "\n")
-        streams.append("\n".join(tc_nk) + "\n")
-        streams.append("\n".join(tc_str) + "\n")
-    # 7. Strings & space-separated int lines without header
-    for s in ("a", "aba", "abcba", "aabbbcc", "101010", "hello world"):
+
+    # 5. `n` followed by 1 string of length `n`, 2 strings of length `n`, or raw strings (22+ each)
+    str_samples = [
+        "a", "b", "ab", "ba", "aa", "aba", "aab", "abc", "cba", "abba", "abcd", "aabb",
+        "abcba", "aabbc", "abacaba", "racecar", "aabbbcc", "xyzxyz", "010101", "110011",
+        "()()()", "(())()",
+    ]
+    for trial in range(6):
+        ln_c = 4 + trial * 2
+        str_samples.append("".join(rng.choice(alpha_custom) for _ in range(ln_c)))
+    for s in str_samples:
         streams.append(f"{s}\n")
         streams.append(f"{len(s)}\n{s}\n")
-    for k in range(6):
-        vals = " ".join(str(rng.randint(1, 12)) for _ in range(k + 2))
+    for trial in range(22):
+        ln_pair = 1 + (trial % 10)
+        s1 = "".join(rng.choice(alpha_custom) for _ in range(ln_pair))
+        s2 = "".join(rng.choice(alpha_custom) for _ in range(ln_pair))
+        streams.append(f"{ln_pair}\n{s1}\n{s2}\n")
+        streams.append(f"{s1}\n{s2}\n")
+
+    # 6. `n` followed by `n` lines of single ints or pairs (20 streams each)
+    for n in (1, 2, 3, 4, 5, 6, 8, 10, 12, 15):
+        for rep in range(2):
+            lines1 = "\n".join(str(rng.randint(1, 20)) for _ in range(n))
+            streams.append(f"{n}\n{lines1}\n")
+            lines2 = "\n".join(f"{rng.randint(1, 12)} {rng.randint(1, 12)}" for _ in range(n))
+            streams.append(f"{n}\n{lines2}\n")
+
+    # 7. `n m` followed by two arrays or `n x m` grid (20 streams each)
+    for n, m in ((1, 1), (1, 3), (2, 2), (2, 3), (3, 2), (3, 3), (3, 4), (4, 3), (4, 4), (5, 5)):
+        for rep in range(2):
+            a1 = " ".join(str(rng.randint(1, 9)) for _ in range(n))
+            a2 = " ".join(str(rng.randint(1, 9)) for _ in range(m))
+            streams.append(f"{n} {m}\n{a1}\n{a2}\n")
+            grid = "\n".join(" ".join(str(rng.randint(0, 5)) for _ in range(m)) for _ in range(n))
+            streams.append(f"{n} {m}\n{grid}\n")
+
+    # 8. `T` testcases of: (a) `n` + `n` ints, (b) `n k` + `n` ints, (c) `n` + string, (d) single int, (e) string, (f) `a b` (20 streams each!)
+    for trial in range(20):
+        t = 1 + (trial % 3)
+        tc_arr, tc_nk, tc_nstr, tc_int, tc_str, tc_ab = [f"{t}"], [f"{t}"], [f"{t}"], [f"{t}"], [f"{t}"], [f"{t}"]
+        for _ in range(t):
+            nn = rng.randint(2, 10)
+            kk = rng.randint(1, nn)
+            vals = " ".join(str(rng.randint(1, 12)) for _ in range(nn))
+            s_val = "".join(rng.choice(alpha_custom) for _ in range(nn))
+            tc_arr.extend([str(nn), vals])
+            tc_nk.extend([f"{nn} {kk}", vals])
+            tc_nstr.extend([str(nn), s_val])
+            tc_int.append(str(rng.randint(1, 40)))
+            tc_str.append(s_val)
+            tc_ab.append(f"{rng.randint(1, 25)} {rng.randint(1, 25)}")
+        for tc in (tc_arr, tc_nk, tc_nstr, tc_int, tc_str, tc_ab):
+            streams.append("\n".join(tc) + "\n")
+
+    # 9. Space-separated int list on 1 line without header (20 streams)
+    for k in range(20):
+        vals = " ".join(str(rng.randint(-5, 15)) for _ in range(2 + (k % 12)))
         streams.append(f"{vals}\n")
     return streams
 
 
-def _auto_verify_zero_arg_stdin(orig_src, cand_src, fn_name, min_valid=18, budget=0.75):
+def _auto_verify_zero_arg_stdin(orig_src, cand_src, fn_name, min_valid=18, budget=0.85):
     """Differential test a 0-arg `input()` solver over synthesized `stdin` streams (checking return + stdout + exceptions)."""
     st = {"ok": False, "run": 0, "valid": 0, "exc": 0, "msg": "", "inconclusive": False, "best_stdin": None}
     na = load_namespace(orig_src, "__zstdin_a__")
@@ -517,27 +581,30 @@ def _auto_verify_zero_arg_stdin(orig_src, cand_src, fn_name, min_valid=18, budge
     def _call_stdio(f, payload):
         old_in, old_out = sys.stdin, sys.stdout
         buf_out = io.StringIO()
-        sys.stdin, sys.stdout = io.StringIO(payload), buf_out
+        in_io = io.StringIO(payload)
+        sys.stdin, sys.stdout = in_io, buf_out
+        tp0 = time.perf_counter()
         try:
-            return ("ok", f()), buf_out.getvalue()
+            rv = f()
+            return ("ok", rv), buf_out.getvalue(), in_io.tell(), time.perf_counter() - tp0
         except _Deadline:
             raise
         except BaseException as e:  # noqa
-            return ("exc", type(e).__name__), buf_out.getvalue()
+            return ("exc", type(e).__name__), buf_out.getvalue(), in_io.tell(), time.perf_counter() - tp0
         finally:
             sys.stdin, sys.stdout = old_in, old_out
 
     t0 = time.perf_counter()
-    best_len = -1
-    for payload in _synthesize_stdin_streams():
-        if st["valid"] >= 40 or time.perf_counter() - t0 > budget:
+    best_score = -1.0
+    for payload in _synthesize_stdin_streams(orig_src):
+        if st["valid"] >= 36 or time.perf_counter() - t0 > budget:
             break
         try:
-            (ka, ra), outa = with_deadline(_call_stdio, 0.03)(fa, payload)
+            (ka, ra), outa, read_a, dt_a = with_deadline(_call_stdio, 0.025)(fa, payload)
         except _Deadline:
             continue
         try:
-            (kb, rb), outb = with_deadline(_call_stdio, 0.06)(fb, payload)
+            (kb, rb), outb, _, _ = with_deadline(_call_stdio, 0.05)(fb, payload)
         except _Deadline:
             st["msg"] = f"optimized version timed out on stdin {payload[:40]!r}"
             return st
@@ -558,9 +625,14 @@ def _auto_verify_zero_arg_stdin(orig_src, cand_src, fn_name, min_valid=18, budge
             st["msg"] = f"stdout mismatch on stdin {payload[:40]!r}: {_short(outa)} vs {_short(outb)}"
             return st
         st["valid"] += 1
-        if len(payload) > best_len:
-            best_len = len(payload)
-            st["best_stdin"] = payload
+        # Prefer streams that were fully consumed (`read_a`) and exercised `fa` the most (`dt_a`)
+        consumed = payload[:read_a] if read_a > 0 else payload
+        if not consumed.endswith("\n"):
+            consumed += "\n"
+        score = dt_a + 1e-6 * len(consumed)
+        if score > best_score:
+            best_score = score
+            st["best_stdin"] = consumed
 
     if st["valid"] < min_valid:
         st["inconclusive"] = True
@@ -584,7 +656,7 @@ def _ab_guard_stdin(cur_src, new_src, fn_name, seed_stdin):
         s_in, eff_n = _scale_stdin_for_bench(seed_stdin, 128)
         try:
             with_deadline(w_fa, 0.12)(s_in)
-        except Exception:
+        except (Exception, _Deadline):
             s_in, eff_n = seed_stdin, 16
             with_deadline(w_fa, 0.12)(s_in)
         argsets = [[s_in] for _ in range(4)]
@@ -595,7 +667,7 @@ def _ab_guard_stdin(cur_src, new_src, fn_name, seed_stdin):
             return None
         return {"ratio": ratio, "noise": float(row.get("spread") or 0.0),
                 "n": eff_n, "a": row.get("a"), "b": row.get("b")}
-    except Exception:
+    except (Exception, _Deadline):
         return None
 
 
@@ -1418,6 +1490,17 @@ def _conditional_costs(self, fn):
         for n in ast.walk(fn)
         if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
     ]
+    for n in ast.walk(fn):
+        if isinstance(n, (ast.Assign, ast.AugAssign)):
+            tgts = n.targets if isinstance(n, ast.Assign) else [n.target]
+            for t in tgts:
+                if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name):
+                    assign_pairs.append((t.value.id, {x.id for x in ast.walk(n.value) if isinstance(x, ast.Name)} | {x.id for x in ast.walk(t.slice) if isinstance(x, ast.Name)}))
+        elif isinstance(n, ast.Call):
+            if isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name) and n.func.attr in ("append", "extend", "add", "update"):
+                assign_pairs.append((n.func.value.id, {x.id for a in n.args for x in ast.walk(a) if isinstance(x, ast.Name)}))
+            elif call_name(n) in ("_count_elements", "._count_elements") and len(n.args) >= 2 and isinstance(n.args[0], ast.Name):
+                assign_pairs.append((n.args[0].id, {x.id for x in ast.walk(n.args[1]) if isinstance(x, ast.Name)}))
     changed_pd = True
     while changed_pd:
         changed_pd = False
